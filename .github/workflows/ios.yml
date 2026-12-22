@@ -10,13 +10,24 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    runs-on: macos-26
+    # Pushes build on several Mac types, because macos-26 machines sometimes never start.
+    # TestFlight uploads use one machine only.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'push' && '["macos-26","macos-26-intel","macos-15"]' || '["macos-26"]') }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       UPLOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.testflight }}
-      BUNDLE_ID: ${{ vars.BUNDLE_ID || 'com.example.acamera' }}
+      BUNDLE_ID: ${{ vars.BUNDLE_ID || 'com.acamera.app' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Select the newest Xcode 26 and its Metal compiler
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -version
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
       - run: brew install xcodegen && xcodegen generate
       - name: Compile app and shaders
         run: |

@@ -15,7 +15,7 @@ targets:
     sources: [ACamera]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.acamera
+        PRODUCT_BUNDLE_IDENTIFIER: com.acamera.app
         SWIFT_OBJC_BRIDGING_HEADER: ACamera/App/Bridging.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
