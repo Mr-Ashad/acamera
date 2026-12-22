@@ -31,5 +31,5 @@ targets:
         UIRequiredDeviceCapabilities: [arm64, metal]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         ITSAppUsesNonExemptEncryption: false
-        NSCameraUsageDescription: ACamera uses the camera to take photos.
-        NSPhotoLibraryAddUsageDescription: ACamera saves the photos you take to your library.
+        NSCameraUsageDescription: ANcamera uses the camera to take photos.
+        NSPhotoLibraryAddUsageDescription: ANcamera saves the photos you take to your library.

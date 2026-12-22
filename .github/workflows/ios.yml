@@ -11,11 +11,11 @@ concurrency:
 jobs:
   build:
     # Pushes build on several Mac types, because macos-26 machines sometimes never start.
-    # TestFlight uploads use one machine only.
+    # TestFlight uploads use one machine only, the type with the shortest queue.
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'push' && '["macos-26","macos-26-intel","macos-15"]' || '["macos-26"]') }}
+        os: ${{ fromJSON(github.event_name == 'push' && '["macos-26","macos-26-intel","macos-15"]' || '["macos-26-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -58,6 +58,7 @@ jobs:
           KEY: ${{ secrets.ASC_KEY_P8 }}
           TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -o pipefail
           mkdir -p ~/.appstoreconnect/private_keys
           P8=~/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8
           trap 'rm -f "$P8"' EXIT
@@ -67,6 +68,10 @@ jobs:
           plutil -insert destination -string export export.plist
           plutil -insert signingStyle -string automatic export.plist
           plutil -insert teamID -string "$TEAM" export.plist
+          # on failure, show the reason on the run page
+          fail() { e=$(grep -iE "error|fail|invalid|reason" "$1" | sort -u | head -30); [ -n "$e" ] || e=$(tail -30 "$1"); e=${e//'%'/'%25'}; echo "::error title=$2::${e//$'\n'/'%0A'}"; exit 1; }
           xcodebuild -exportArchive -archivePath build/ACamera.xcarchive -exportPath build/ipa -exportOptionsPlist export.plist \
-            -allowProvisioningUpdates -authenticationKeyPath "$P8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER"
-          xcrun altool --upload-app -t ios -f build/ipa/*.ipa --apiKey "$KEY_ID" --apiIssuer "$ISSUER"
+            -allowProvisioningUpdates -authenticationKeyPath "$P8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER" 2>&1 | tee sign.log || fail sign.log "Signing failed"
+          xcrun altool --upload-app -t ios -f build/ipa/*.ipa --apiKey "$KEY_ID" --apiIssuer "$ISSUER" 2>&1 | tee upload.log || fail upload.log "Upload failed"
+          # altool can report an error and still exit normally
+          grep -q "UPLOAD SUCCEEDED\|No errors uploading" upload.log || fail upload.log "Upload not confirmed"
