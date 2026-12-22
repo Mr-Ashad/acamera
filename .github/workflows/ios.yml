@@ -5,7 +5,9 @@ on:
     inputs:
       testflight: { description: Upload to TestFlight, type: boolean, default: true }
 permissions: { contents: read }
-concurrency: { group: ios-${{ github.ref }}-${{ github.event_name }}, cancel-in-progress: true }
+concurrency:
+  group: ios-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-26
