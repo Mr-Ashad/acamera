@@ -1,0 +1,35 @@
+# XcodeGen project description; the cloud build turns this into ACamera.xcodeproj.
+name: ACamera
+options:
+  deploymentTarget: { iOS: "17.0" }
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CLANG_CXX_LANGUAGE_STANDARD: c++20
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  ACamera:
+    type: application
+    platform: iOS
+    sources: [ACamera]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.acamera
+        SWIFT_OBJC_BRIDGING_HEADER: ACamera/App/Bridging.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+    info:
+      path: ACamera/Info.plist
+      properties:
+        CFBundleDisplayName: ACamera
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: { UIColorName: "" }
+        UIRequiredDeviceCapabilities: [arm64, metal]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+        NSCameraUsageDescription: ACamera uses the camera to take photos.
+        NSPhotoLibraryAddUsageDescription: ACamera saves the photos you take to your library.

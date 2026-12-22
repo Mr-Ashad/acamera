@@ -1,0 +1,5 @@
+build/
+*.xcodeproj/
+ACamera/Info.plist
+tests/generated.*
+*.p8
