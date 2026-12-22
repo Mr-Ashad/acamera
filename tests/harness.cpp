@@ -44,12 +44,15 @@ int main(int, char **a) {
     fscanf(f, "%d %d %d %d %lf %lf %d %d %d %d", &b.width, &b.height, &b.frameCount, &night, &b.meteredDuration, &mi, &b.cfa[0], &b.cfa[1], &b.cfa[2], &b.cfa[3]);
     b.night = night; b.meteredISO = (float)mi;
     for (int i = 0; i < b.frameCount; i++) { double d, s; fscanf(f, "%lf %lf", &d, &s); b.exposure[i] = {d, (float)s}; }
+    if (fscanf(f, "%f", &b.bias) != 1) b.bias = 0;
     fclose(f);
     static BCDng dng; auto dn = load(dir + "/ref.dng");
     if (!bc_parse_dng(dn.data(), dn.size(), &dng)) { puts("dng parse failed"); return 1; }
     printf("dng black %g %g %g %g white %g neutral %g %g %g noise %g %g map %dx%d illum %d %d fwd %d\n", dng.black[0], dng.black[1], dng.black[2], dng.black[3],
            dng.white, dng.neutral[0], dng.neutral[1], dng.neutral[2], dng.noiseS, dng.noiseR, dng.gmW, dng.gmH, dng.illum1, dng.illum2, dng.hasForward);
     auto raw = load(dir + "/frames.raw");
+    bool sure; const float scale = bc_match_levels((uint16_t *)raw.data(), &b, &dng, 0, &sure);
+    printf("level scale %g (%s)\n", scale, sure ? "sure" : "guess");
     int ref = bc_pick_reference((uint16_t *)raw.data(), &b); printf("reference %d\n", ref);
     BCPipeline *p = bc_pipeline_create(&b, &dng, ref);
     std::vector<std::vector<uint8_t>> buf(bc_buffer_count(p));

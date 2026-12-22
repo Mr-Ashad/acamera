@@ -167,6 +167,7 @@ struct BCPipeline {
     std::vector<Pass> stage[2];
     std::vector<float> gainMap;
     float underexposure = 1;
+    float brightness = 1;           // exposure compensation as a gain
     bool night = false;
     double effectiveFrames = 1;
 
@@ -177,6 +178,36 @@ struct BCPipeline {
 };
 
 static int tilesFor(int dim, int stride) { return (dim + stride - 1) / stride + 1; }
+
+float bc_match_levels(const uint16_t *f, const BCBurst *b, BCDng *d, float hint, bool *sure) {
+    // darkest and brightest levels over all frames, ignoring a few stuck pixels
+    const size_t area = (size_t)b->width * b->height, total = area * (size_t)b->frameCount;
+    std::vector<uint32_t> hist(65536);
+    size_t n = 0;
+    for (size_t i = 0; i < total; i += 61, n++) hist[f[i]]++;
+    auto level = [&](double q) {
+        size_t want = (size_t)(q * (double)n), seen = 0;
+        for (int v = 0; v < 65536; v++) if ((seen += hist[v]) > want) return (float)v;
+        return 65535.0f;
+    };
+    const float lo = level(0.01), hi = level(0.9995);
+    float black = 0;
+    for (float v : d->black) black += v / 4;
+
+    // nothing real is far below black (noise only a little) or above white
+    const float scales[4] = {4, 1, 16, 0.25f};
+    float best = 0; int fits = 0;
+    for (float s : scales) {
+        if (d->white * s > 65535.0f || lo < black * s * 0.6f || hi > d->white * s * 1.01f) continue;
+        fits++;
+        if (best == 0 || s == hint) best = s;
+    }
+    if (sure) *sure = fits == 1;
+    if (best == 0) best = 1;
+    for (float &v : d->black) v *= best;
+    d->white *= best;
+    return best;
+}
 
 BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
     auto *pl = new BCPipeline();
@@ -194,6 +225,7 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
     pl->effectiveFrames = std::max(1.0, 0.7 * light);       // robust merging never reaches the ideal average
     pl->underexposure = (float)std::clamp(b->meteredDuration * b->meteredISO / refExposure, 1.0, 8.0);
     pl->night = b->night;
+    pl->brightness = std::exp2(std::clamp(b->bias, -3.0f, 3.0f));
 
     const float gain = b->exposure[ref].iso / 100.0f;
     p.noiseS = d->hasNoise ? d->noiseS : 2.0e-4f * gain;
@@ -308,8 +340,10 @@ void bc_auto_tone(BCPipeline *pl, const uint16_t *lum) {
 
     // u restores what the light meter asked for; the scene itself then decides how far to lift the shadows
     const float u = pl->underexposure;
-    float lng = std::clamp((pl->night ? 0.12f : 0.20f) / key, u * 0.8f, u * (pl->night ? 2.5f : 5.0f));
-    float sht = std::clamp(0.85f / pct(0.995), 0.7f, std::min(u, lng));
+    // exposure compensation moves the brightness goal, otherwise the automatic tone would cancel it
+    const float goal = pl->brightness;
+    float lng = std::clamp((pl->night ? 0.12f : 0.20f) * goal / key, u * 0.8f, u * (pl->night ? 2.5f : 5.0f));
+    float sht = std::clamp(std::clamp(0.85f * goal, 0.2f, 1.3f) / pct(0.995), 0.7f, std::min(u, lng));
     lng = std::min(lng, sht * 12.0f);
     p.expo[0] = sht; p.expo[1] = std::sqrt(sht * lng); p.expo[2] = lng;
     p.blackPoint = std::clamp(pct(0.002) * lng * 0.7f, 1e-4f, pl->night ? 0.02f : 0.012f);

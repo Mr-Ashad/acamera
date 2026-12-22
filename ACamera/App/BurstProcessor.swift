@@ -26,6 +26,7 @@ final class BurstProcessor: @unchecked Sendable {
     private let lock = NSLock()
     private var freeFrames: [MTLBuffer] = []
     private var work: [Int: MTLBuffer] = [:]        // touched only on `queue`
+    private var levelScale: Float = 0               // RAW samples per DNG level, as last measured; only on `queue`
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue() else { return nil }
@@ -94,6 +95,9 @@ final class BurstProcessor: @unchecked Sendable {
         guard parsed else { throw ProcessingError.badCalibration }
 
         let raw = burst.frames.contents().assumingMemoryBound(to: UInt16.self)
+        var sure = false
+        let scale = bc_match_levels(raw, &burst.info, calibration, levelScale, &sure)
+        if sure { levelScale = scale }
         let reference = bc_pick_reference(raw, &burst.info)
         guard let pipeline = bc_pipeline_create(&burst.info, calibration, reference) else { throw ProcessingError.unsupported }
         defer { bc_pipeline_destroy(pipeline) }
@@ -114,7 +118,11 @@ final class BurstProcessor: @unchecked Sendable {
         try execute(pipeline, stage: 0)
         bc_auto_tone(pipeline, work[Int(bc_luma_buffer())]!.contents().assumingMemoryBound(to: UInt16.self))
         try execute(pipeline, stage: 1)
-        return try encode(work[Int(bc_output_buffer())]!, burst)
+        // kept in the file so a colour problem can be traced from the photo alone
+        let levels = calibration.pointee
+        let note = String(format: "ANcamera %d frames, black %.0f, white %.0f, scale %g%@, exposure %+.1f",
+                          burst.info.frameCount, levels.black.0, levels.white, scale, sure ? "" : " (guess)", burst.info.bias)
+        return try encode(work[Int(bc_output_buffer())]!, burst, note)
     }
 
     private func execute(_ pipeline: OpaquePointer, stage: Int32) throws {
@@ -154,7 +162,9 @@ final class BurstProcessor: @unchecked Sendable {
         }
     }
 
-    private func encode(_ pixels: MTLBuffer, _ burst: RawBurst) throws -> Data {
+    private func encode(_ pixels: MTLBuffer, _ burst: RawBurst, _ note: String) throws -> Data {
+        var exif = burst.exif
+        exif[kCGImagePropertyExifUserComment as String] = note
         let w = Int(burst.info.width), h = Int(burst.info.height)
         guard let provider = CGDataProvider(dataInfo: nil, data: pixels.contents(), size: w * h * 4, releaseData: { _, _, _ in }),
               let image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
@@ -165,8 +175,8 @@ final class BurstProcessor: @unchecked Sendable {
         let orientation: CGImagePropertyOrientation = switch Int(burst.angle.rounded()) { case 90: .right; case 180: .down; case 270: .left; default: .up }
         let properties: [CFString: Any] = [
             kCGImagePropertyOrientation: orientation.rawValue,
-            kCGImagePropertyExifDictionary: burst.exif,
-            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFSoftware: "ACamera", kCGImagePropertyTIFFMake: "Apple", kCGImagePropertyTIFFModel: "iPhone"],
+            kCGImagePropertyExifDictionary: exif,
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFSoftware: "ANcamera", kCGImagePropertyTIFFMake: "Apple", kCGImagePropertyTIFFModel: "iPhone"],
         ]
         return try Self.heic(image, zoom: burst.zoom, properties: properties)
     }

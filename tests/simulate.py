@@ -9,7 +9,8 @@ SC = {  # exposure of the reference relative to a normal exposure, noise (S,R), 
  'indoor':  dict(under=1.6, S=4e-3, R=3e-5, ratios=[1]*8+[2], shake=6, night=0),
  'night':   dict(under=1.0, S=1.5e-2, R=3e-4, ratios=[1]*9+[2]*3, shake=10, night=1),
  'single':  dict(under=2.4, S=6e-4, R=2e-6, ratios=[1], shake=0, night=0)}
-c = SC[name]; W, H = map(int, os.environ.get('SIZE', '1024x768').split('x')); rng = np.random.default_rng(7)
+c = SC[name]; bias = float(os.environ.get('BIAS', '0')); c['under'] /= 2**bias     # exposure compensation in EV
+W, H = map(int, os.environ.get('SIZE', '1024x768').split('x')); rng = np.random.default_rng(7)
 d = os.path.join(work, name); os.makedirs(d, exist_ok=True)
 
 def fractal(h, w, beta, r):
@@ -45,6 +46,7 @@ yy, xx = np.mgrid[0:H, 0:W].astype(float)
 gmW, gmH = 17, 13; gy, gx = np.mgrid[0:gmH, 0:gmW]; gm = 1+.9*(((gx/(gmW-1)-.5)**2+(gy/(gmH-1)-.5)**2)*2)
 shade = 1/map_coordinates(gm, [(yy+.5)/H*(gmH-1), (xx+.5)/W*(gmW-1)], order=1)
 cfa = [2,1,1,0]; black, white = 528, 4095
+scale = int(os.environ.get('RAWSCALE', '4'))     # iPhones deliver 14-bit samples while the DNG describes 12-bit ones; 1 = same scale
 def frame(k, dx, dy, rot, ratio, noise=True):
     cy, cx = H/2, W/2; sx = cx+(xx-cx)*np.cos(rot)-(yy-cy)*np.sin(rot)+dx; sy = cy+(xx-cx)*np.sin(rot)+(yy-cy)*np.cos(rot)+dy
     out = np.zeros((H, W)); bx, by = 700+14*k, 250+5*k; ball = (sx-bx)**2+(sy-by)**2 < 45**2
@@ -55,13 +57,13 @@ def frame(k, dx, dy, rot, ratio, noise=True):
     x = out*shade/c['under']*ratio
     if noise: x = x+rng.normal(size=x.shape)*np.sqrt(c['S']*np.maximum(x, 0)+c['R'])
     return x
-q = lambda x: np.clip(np.round(x*(white-black)+black), 0, white).astype('<u2')
+q = lambda x: np.clip(np.round((x*(white-black)+black)*scale), 0, white*scale).astype('<u2')
 n = len(c['ratios']); path = np.cumsum(rng.normal(size=(n, 2)), 0)*c['shake']/2; path -= path[0]; rot = np.cumsum(rng.normal(size=n))*4e-4; rot -= rot[0]
 with open(d+'/frames.raw', 'wb') as f:
     for k in range(n): f.write(q(frame(k, *path[k], rot[k], c['ratios'][k])).tobytes())
 base = .01
 with open(d+'/burst.txt', 'w') as f:
-    f.write(f"{W} {H} {n} {c['night']} {base*c['under']} 100 {' '.join(map(str, cfa))}\n"+''.join(f'{base*r} 100\n' for r in c['ratios']))
+    f.write(f"{W} {H} {n} {c['night']} {base*c['under']*2**bias} 100 {' '.join(map(str, cfa))}\n"+''.join(f'{base*r} 100\n' for r in c['ratios'])+f'{bias}\n')
 # a small DNG: colour tags in IFD0, sensor tags in a SubIFD, as iPhones write them
 def ifd(tags, at):
     tags = sorted(tags); body = b''; head = struct.pack('<H', len(tags)); off = at+2+12*len(tags)+4
@@ -82,7 +84,7 @@ r = subprocess.run([exe, d], capture_output=True, text=True, timeout=100); print
 if r.returncode: sys.exit(1)
 ref = int(r.stdout.split('reference ')[1].split()[0])
 truth = frame(ref, *path[ref], rot[ref], 1, False)
-raw = np.fromfile(d+'/frames.raw', '<u2').reshape(n, H, W)[ref]; one = (raw.astype(float)-black)/(white-black)
+raw = np.fromfile(d+'/frames.raw', '<u2').reshape(n, H, W)[ref]; one = (raw.astype(float)/scale-black)/(white-black)
 mg = np.fromfile(d+'/merged.f16', '<f2').reshape(H//2, W//2, 4).astype(float); me = np.zeros((H, W))
 for i in range(4): me[i>>1::2, i&1::2] = mg[..., i]
 ok = truth < .97; psnr = lambda a, m=ok: -10*np.log10(np.mean((a-truth)[m & ok]**2))

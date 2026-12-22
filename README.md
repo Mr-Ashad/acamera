@@ -14,11 +14,11 @@ If a camera has no Bayer RAW, the app falls back to Apple's standard capture and
 
 ## Lens
 
-Lens mode (and the Lens button on your last photo) identifies things with free tools:
+Lens mode scans the live viewfinder, and the shutter freezes the frame for a closer look. The Lens button on your last photo does the same there. It uses free tools:
 
 - On the phone: text, barcodes, QR codes and general object labels (Apple Vision), plus Live Text and Visual Look Up (VisionKit).
-- Barcode look-up: [Open Food Facts](https://world.openfoodfacts.org) and its sister databases, open data under the ODbL licence. Only the barcode number is sent, and only when you tap Look Up.
-- Web search opens in your browser. For an exact visual match, share the photo to an app such as Google.
+- Barcode look-up: [Open Food Facts](https://world.openfoodfacts.org) and its sister databases, open data under the ODbL licence. Only the barcode number is sent, and only when you tap Look up.
+- Links and web searches open on top of the camera. For an exact visual match, share the photo to an app such as Google.
 
 Before a public release, add a contact address to the `User-Agent` in `LensView.swift`; Open Food Facts asks apps for one.
 
@@ -51,7 +51,7 @@ The look is set in `bc_auto_tone` in `ACamera/Core/BurstCore.cpp` (brightness, c
 
     pip install ziglang numpy scipy pillow
     sh tests/build.sh "python -m ziglang c++" harness.exe
-    python tests/simulate.py harness.exe work hdr      # or indoor, night, single
+    python tests/simulate.py harness.exe work hdr      # or indoor, night, single; BIAS=1 brightens by 1 EV, RAWSCALE=1 tests 12-bit samples
 
 ## References
 

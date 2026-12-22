@@ -46,8 +46,14 @@ typedef struct {
     BCExposure exposure[BC_FRAMES_MAX];
     double meteredDuration;
     float meteredISO;
+    float bias;                       // exposure compensation in EV, already part of the metered exposure
     bool night;
 } BCBurst;
+
+// iPhones hand over 14-bit samples, while the DNG may describe the same frame in 12 bits. Finds the scale
+// between the two from the pixels and applies it to black and white. `hint` is the scale of the last sure
+// answer (0 = none), used when a flat scene fits several. Returns the scale; `sure` tells if it was unambiguous.
+float bc_match_levels(const uint16_t *frames, const BCBurst *burst, BCDng *dng, float hint, bool *sure);
 
 // Sharpest of the first three normally exposed frames ("lucky imaging").
 int bc_pick_reference(const uint16_t *frames, const BCBurst *burst);

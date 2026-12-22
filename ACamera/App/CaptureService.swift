@@ -45,6 +45,7 @@ actor CaptureService {
     private let output = AVCapturePhotoOutput()
     private var input: AVCaptureDeviceInput?
     private var configured = false
+    private var focusTurn = 0               // tells a slow focus lock that something newer happened
     private var collectors: [ObjectIdentifier: AnyObject] = [:]
     private let processor: BurstProcessor
 
@@ -115,12 +116,33 @@ actor CaptureService {
         if session.canAddInput(new) {
             session.addInput(new); input = new
         } else if let old { session.addInput(old) }
+        turnScannerUpright()
         session.commitConfiguration()
         configureDevice(device)
         prepare()
     }
 
+    /// Lens reads live frames; the extra output is only there while it is in use, so photos keep the whole camera.
+    func setScanner(_ scanner: LensScanner, on: Bool) {
+        guard configured, on != session.outputs.contains(scanner.output) else { return }
+        session.beginConfiguration()
+        if !on { session.removeOutput(scanner.output) }
+        else if session.canAddOutput(scanner.output) { session.addOutput(scanner.output) }
+        turnScannerUpright()
+        session.commitConfiguration()
+        prepare()
+    }
+
+    private func turnScannerUpright() {
+        for case let video as AVCaptureVideoDataOutput in session.outputs {
+            guard let connection = video.connection(with: .video) else { continue }
+            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
+            if connection.isVideoMirroringSupported { connection.automaticallyAdjustsVideoMirroring = false; connection.isVideoMirrored = false }
+        }
+    }
+
     private func configureDevice(_ device: AVCaptureDevice) {
+        focusTurn += 1
         withLock(device) {
             if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
@@ -134,8 +156,11 @@ actor CaptureService {
         device.unlockForConfiguration()
     }
 
-    func focus(at point: CGPoint?) {
+    /// nil goes back to automatic. `lock` keeps focus and exposure as they are once both have settled.
+    func focus(at point: CGPoint?, lock: Bool = false) async {
         guard let device = input?.device else { return }
+        focusTurn += 1
+        let turn = focusTurn
         let target = point ?? CGPoint(x: 0.5, y: 0.5)
         withLock(device) {
             if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = target }
@@ -143,6 +168,17 @@ actor CaptureService {
             if device.isFocusModeSupported(focus) { device.focusMode = focus }
             if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = target }
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+            device.isSubjectAreaChangeMonitoringEnabled = !lock
+        }
+        guard lock else { return }
+        for wait in [300] + Array(repeating: 50, count: 24) {
+            try? await Task.sleep(for: .milliseconds(wait))
+            guard turn == focusTurn else { return }         // tapped elsewhere or changed lens meanwhile
+            if !device.isAdjustingFocus && !device.isAdjustingExposure { break }
+        }
+        withLock(device) {
+            if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+            if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }    // exposure compensation still works
         }
     }
 
@@ -191,7 +227,7 @@ actor CaptureService {
 
     private func captureBurst(_ device: AVCaptureDevice, _ format: OSType, _ night: Bool, _ shake: Float, _ angle: CGFloat,
                               _ zoom: Double, _ onExposed: @escaping @Sendable () -> Void) async throws -> RawBurst {
-        let f = device.activeFormat
+        let f = device.activeFormat, bias = device.exposureTargetBias
         var plan = BCPlanInput(meteredDuration: device.exposureDuration.seconds, minDuration: f.minExposureDuration.seconds,
                                maxDuration: f.maxExposureDuration.seconds, meteredISO: device.iso, minISO: f.minISO, maxISO: f.maxISO,
                                shake: shake, night: night)
@@ -235,6 +271,7 @@ actor CaptureService {
         }
         info.meteredDuration = plan.meteredDuration
         info.meteredISO = plan.meteredISO
+        info.bias = bias
         info.night = night
         return RawBurst(frames: result.buffer, info: info, calibration: result.dng, angle: angle, zoom: zoom, exif: result.exif)
     }

@@ -6,6 +6,7 @@ import UIKit
 
 @MainActor @Observable
 final class CameraModel {
+    struct FocusMark: Equatable { let id = UUID(); let point: CGPoint; let locked: Bool }
     enum Mode: String, CaseIterable { case lens = "Lens", photo = "Photo", night = "Night" }
 
     private(set) var lenses: [Lens] = []
@@ -16,8 +17,10 @@ final class CameraModel {
     private(set) var blink = false
     private(set) var ready = false
     var message: String?
-    var lensPhoto: LensPhoto?       // shown in the Lens sheet
-    var mode = Mode.photo
+    var still: LensPhoto?           // the frame Lens froze, shown in the viewfinder
+    private(set) var lensResults: [LensResult] = []
+    private(set) var focusMark: FocusMark?
+    var mode = Mode.photo { didSet { if mode != oldValue { modeChanged() } } }
     var zoom = 1.0                  // digital zoom within the current lens
     var bias: Float = 0 { didSet { let b = bias; Task { await service?.setBias(b) } } }
 
@@ -30,12 +33,44 @@ final class CameraModel {
     @ObservationIgnored private let processor = BurstProcessor()
     @ObservationIgnored private let service: CaptureService?
     @ObservationIgnored private let motion = MotionMeter()
+    @ObservationIgnored private let scanner = LensScanner()
+    @ObservationIgnored private var tracker = LensTracker()
+    @ObservationIgnored private var lastAdjustment = Date.distantPast
     @ObservationIgnored private var rotation: AVCaptureDevice.RotationCoordinator?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
     init() {
         service = processor.map { CaptureService(processor: $0) }
         session = service?.session
+        scanner.onResults = { [weak self] found in Task { @MainActor in self?.show(found) } }
+    }
+
+    // MARK: Lens
+
+    private func modeChanged() {
+        still = nil; lensResults = []; tracker = LensTracker()
+        updateScannerView()
+        guard ready, let service else { return }
+        let scanner = scanner, on = mode == .lens
+        Task { await service.setScanner(scanner, on: on) }
+    }
+
+    func pauseScanning(_ paused: Bool) { scanner.update { $0.paused = paused } }
+
+    private func updateScannerView() {
+        let zoom = zoom, angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
+        scanner.update { $0.zoom = zoom; $0.angle = angle }
+    }
+
+    private func show(_ found: [LensResult]) {
+        updateScannerView()
+        guard mode == .lens, still == nil else { return }
+        var found = found
+        if lens?.isFront == true {      // the front viewfinder is a mirror
+            for i in found.indices { found[i].box.origin.x = 1 - found[i].box.maxX }
+        }
+        let calm = tracker.update(found)
+        if calm != lensResults { lensResults = calm }
     }
 
     func start() async {
@@ -50,6 +85,7 @@ final class CameraModel {
             lens = first
             ready = true
             trackRotation(first)
+            if mode == .lens { modeChanged() }
             motion.start()
             observe()
         } catch { message = error.localizedDescription }
@@ -61,8 +97,8 @@ final class CameraModel {
             center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [service] _ in
                 Task { await service?.resumeIfNeeded() }
             },
-            center.addObserver(forName: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil, queue: .main) { [service] _ in
-                Task { await service?.focus(at: nil) }
+            center.addObserver(forName: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.sceneMoved() }
             },
             center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [processor] _ in
                 processor?.releaseMemory()
@@ -86,6 +122,7 @@ final class CameraModel {
 
     func select(_ new: Lens) {
         guard ready, !isCapturing, new != lens, let service else { zoom = 1; return }
+        still = nil; focusMark = nil
         Task {
             do {
                 try await service.select(new)
@@ -100,13 +137,32 @@ final class CameraModel {
         select(other)
     }
 
-    func focus(at point: CGPoint) {
+    /// `point` is for the camera, `mark` is where the finger was in the viewfinder.
+    func focus(at point: CGPoint, mark: CGPoint, lock: Bool) {
+        guard ready else { return }
         bias = 0
-        Task { await service?.focus(at: point) }
+        focusMark = FocusMark(point: mark, locked: lock)
+        lastAdjustment = .now
+        Task { await service?.focus(at: point, lock: lock) }
+    }
+
+    func adjustExposure(_ ev: Float) {
+        lastAdjustment = .now
+        let new = abs(ev) < 0.08 ? 0 : min(max(ev, -2), 2)      // easy to find the middle again
+        if new != bias { bias = new }
+    }
+
+    /// The camera now points at something else: back to automatic, unless the user locked it.
+    private func sceneMoved() {
+        guard focusMark?.locked != true, lastAdjustment.timeIntervalSinceNow < -1 else { return }
+        focusMark = nil
+        if bias != 0 { bias = 0 }
+        Task { await service?.focus(at: nil) }
     }
 
     func shoot() {
-        guard canShoot, lensPhoto == nil, let service else { return }
+        if still != nil { still = nil; return }         // the shutter also goes back to live
+        guard canShoot, let service else { return }
         isCapturing = true
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         blink = true
@@ -119,7 +175,8 @@ final class CameraModel {
                 do {
                     let data = try await service.captureForLens(angle: angle)
                     let framed = zoom > 1.01 ? try await Self.crop(data, zoom) : data
-                    lensPhoto = await Self.preview(framed).map { LensPhoto(image: $0) }
+                    let picture = await Self.preview(framed).map { LensPhoto(image: $0) }
+                    if mode == .lens { still = picture; lensResults = []; tracker = LensTracker() }
                 } catch { message = error.localizedDescription }
             }
             return
