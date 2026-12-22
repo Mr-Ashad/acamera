@@ -139,7 +139,7 @@ final class CameraModel {
 
     /// `point` is for the camera, `mark` is where the finger was in the viewfinder.
     func focus(at point: CGPoint, mark: CGPoint, lock: Bool) {
-        guard ready else { return }
+        guard ready, !isCapturing else { return }      // a burst needs one fixed focus
         bias = 0
         focusMark = FocusMark(point: mark, locked: lock)
         lastAdjustment = .now
@@ -154,7 +154,7 @@ final class CameraModel {
 
     /// The camera now points at something else: back to automatic, unless the user locked it.
     private func sceneMoved() {
-        guard focusMark?.locked != true, lastAdjustment.timeIntervalSinceNow < -1 else { return }
+        guard focusMark?.locked != true, !isCapturing, lastAdjustment.timeIntervalSinceNow < -1 else { return }
         focusMark = nil
         if bias != 0 { bias = 0 }
         Task { await service?.focus(at: nil) }

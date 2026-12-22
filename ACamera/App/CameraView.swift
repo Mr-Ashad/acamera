@@ -5,6 +5,7 @@ struct CameraView: View {
     @State private var web: WebPage?
     @State private var dragStart: (vertical: Bool, bias: Float)?
     @State private var pinchStart: Double?
+    @State private var height: CGFloat = 0
     @State private var lastPinch = Date.distantPast
     @State private var showPhoto = false
 
@@ -28,59 +29,100 @@ struct CameraView: View {
     }
 
     private var viewfinder: some View {
-        ZStack {
+        let live: GestureMask = model.still == nil ? .all : .subviews
+        return ZStack {
             Color.black
-            if let session = model.session {
-                CameraPreview(session: session, zoom: model.zoom,
-                              onTap: { model.focus(at: $0, mark: $1, lock: false) },
-                              onHold: { model.focus(at: $0, mark: $1, lock: true); UIImpactFeedbackGenerator(style: .medium).impactOccurred() },
-                              onHardwareShutter: { model.shoot() })
-                .accessibilityLabel("Viewfinder")
-            }
+            preview
             if model.blink { Color.black }
             if model.mode == .lens { LensMarks(results: model.lensResults) }
-            if let mark = model.focusMark {
-                GeometryReader { area in FocusReticle(mark: mark, bias: model.bias, area: area.size) { model.adjustExposure($0) }.id(mark.id) }
-                if mark.locked {
-                    Text("AE/AF LOCK").font(.caption.weight(.semibold)).foregroundStyle(.black).padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(.yellow, in: RoundedRectangle(cornerRadius: 5)).frame(maxHeight: .infinity, alignment: .top).padding(.top, 14)
-                }
-            }
-            if model.isCapturing && model.mode == .night {
-                Text("Hold still").font(.headline).padding(.horizontal, 16).padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule()).frame(maxHeight: .infinity, alignment: .top).padding(.top, 20)
-            }
-            VStack(spacing: 10) {
-                if model.mode == .lens {
-                    if model.lensResults.isEmpty { LensNote("Point at text, a product or a code") }
-                    else { LensChips(results: model.lensResults) { web = $0 } }
-                }
-                lensPicker
-            }
-            .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 14)
-            if let still = model.still { LensStill(photo: still, open: { web = $0 }, close: { withAnimation(.snappy) { model.still = nil } }).id(still.id) }
+            focusOverlay
+            if model.isCapturing && model.mode == .night { holdStill }
+            bottomBar
+            stillPicture
         }
         .aspectRatio(3.0 / 4.0, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .gesture(MagnifyGesture()
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        .gesture(pinch, including: live)
+        .simultaneousGesture(slide, including: live)
+    }
+
+    @ViewBuilder private var preview: some View {
+        if let session = model.session {
+            CameraPreview(session: session, zoom: model.zoom,
+                          onTap: { device, view in model.focus(at: device, mark: view, lock: false) },
+                          onHold: { device, view in
+                              model.focus(at: device, mark: view, lock: true)
+                              UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                          },
+                          onHardwareShutter: { model.shoot() })
+            .accessibilityLabel("Viewfinder")
+        }
+    }
+
+    @ViewBuilder private var focusOverlay: some View {
+        if let mark = model.focusMark {
+            GeometryReader { area in
+                FocusReticle(mark: mark, bias: model.bias, area: area.size, adjust: { ev in model.adjustExposure(ev) }).id(mark.id)
+            }
+            if mark.locked {
+                Text("AE/AF LOCK").font(.caption.weight(.semibold)).foregroundStyle(Color.black).padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.yellow, in: RoundedRectangle(cornerRadius: 5))
+                    .frame(maxHeight: .infinity, alignment: .top).padding(.top, 14)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var holdStill: some View {
+        Text("Hold still").font(.headline).padding(.horizontal, 16).padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .frame(maxHeight: .infinity, alignment: .top).padding(.top, 20)
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 10) {
+            if model.mode == .lens {
+                if model.lensResults.isEmpty { LensNote("Point at text, a product or a code") }
+                else { LensChips(results: model.lensResults, open: { page in web = page }) }
+            }
+            lensPicker
+        }
+        .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 14)
+    }
+
+    @ViewBuilder private var stillPicture: some View {
+        if let still = model.still {
+            LensStill(photo: still, open: { page in web = page }, close: { withAnimation(.snappy) { model.still = nil } }).id(still.id)
+        }
+    }
+
+    private var pinch: some Gesture {
+        MagnifyGesture()
             .onChanged { value in
                 let start = pinchStart ?? model.zoom
                 pinchStart = start
-                model.zoom = min(max(start * value.magnification, 1), 4)
+                model.zoom = min(max(start * Double(value.magnification), 1), 4)
             }
-            .onEnded { _ in pinchStart = nil; lastPinch = .now }, including: model.still == nil ? .all : .subviews)
-        .simultaneousGesture(DragGesture(minimumDistance: 14)
+            .onEnded { _ in pinchStart = nil; lastPinch = Date.now }
+    }
+
+    /// Like Apple's Camera: after tapping, slide up or down anywhere to make the photo brighter or darker.
+    private var slide: some Gesture {
+        DragGesture(minimumDistance: 14)
             .onChanged { swipe in
                 let move = swipe.translation
                 let start = dragStart ?? (vertical: abs(move.height) > abs(move.width), bias: model.bias)
                 dragStart = start
-                // like Apple's Camera: after tapping, slide up or down anywhere to make it brighter or darker
-                if start.vertical, model.focusMark != nil, pinchStart == nil { model.adjustExposure(start.bias - Float(move.height) / 110) }
+                guard start.vertical, model.focusMark != nil, pinchStart == nil else { return }
+                model.adjustExposure(start.bias - Float(move.height) / 110)
             }
             .onEnded { swipe in
-                if dragStart?.vertical == false { changeMode(swipe.translation) }
+                // the Lens results at the bottom scroll sideways themselves
+                let onResults = model.mode == .lens && swipe.startLocation.y > height - 125
+                if dragStart?.vertical == false, !onResults { changeMode(swipe.translation) }
                 dragStart = nil
-            }, including: model.still == nil ? .all : .subviews)
+            }
     }
 
     /// Swiping sideways over the viewfinder changes the mode, unless the fingers were pinching.
@@ -164,8 +206,9 @@ private struct FocusReticle: View {
     @State private var dimmed = false
 
     var body: some View {
-        let x = min(max(mark.point.x, 44), max(area.width - 44, 44)), y = min(max(mark.point.y, 70), max(area.height - 70, 70))
-        let rise = CGFloat(bias) / 2 * 42
+        let x: CGFloat = min(max(mark.point.x, 44), max(area.width - 44, 44))
+        let y: CGFloat = min(max(mark.point.y, 70), max(area.height - 70, 70))
+        let rise: CGFloat = CGFloat(bias) * 21, side: CGFloat = x > area.width - 84 ? -56 : 56
         ZStack {
             RoundedRectangle(cornerRadius: 4).stroke(.yellow, lineWidth: 1.5).frame(width: 76, height: 76).scaleEffect(landed ? 1 : 1.5)
             VStack(spacing: 4) {
@@ -174,7 +217,7 @@ private struct FocusReticle: View {
                 Rectangle().frame(width: 1, height: 42 + rise)
             }
             .foregroundStyle(.yellow)
-            .offset(x: x > area.width - 84 ? -56 : 56)
+            .offset(x: side)
         }
         .shadow(color: .black.opacity(0.35), radius: 1)
         .opacity(dimmed ? 0.5 : 1)

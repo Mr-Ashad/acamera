@@ -117,17 +117,19 @@ private struct LensChip: View {
 
     private var title: String {
         switch result.kind {
-        // the end of a web address says who owns it, so shorten it from the front
-        case .link: String((URL(string: result.value)?.host ?? result.value).suffix(34))
+        case .link:
+            // the end of a web address says who owns it, so shorten it from the front
+            let host = URL(string: result.value)?.host ?? result.value
+            return String(host.suffix(34))
         case .barcode:
             switch lookup {
-            case .idle, .loading: "Look up \(result.value)"
-            case .found(let name): Self.short(name)
-            case .missing: "Search \(result.value)"
-            case .failed: "No connection. Try again"
+            case .idle, .loading: return "Look up \(result.value)"
+            case .found(let name): return Self.short(name)
+            case .missing: return "Search \(result.value)"
+            case .failed: return "No connection. Try again"
             }
-        case .code: copied ? "Copied" : Self.short(result.value)
-        case .text, .label: Self.short(result.value)
+        case .code: return copied ? "Copied" : Self.short(result.value)
+        case .text, .label: return Self.short(result.value)
         }
     }
 
