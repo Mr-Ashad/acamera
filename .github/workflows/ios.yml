@@ -23,6 +23,21 @@ jobs:
       BUNDLE_ID: ${{ vars.BUNDLE_ID || 'com.acamera.app' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare the signing key
+        if: env.UPLOAD == 'true'
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          KEY: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          P8=~/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8
+          # rebuild the key file, so lost line breaks or a missing BEGIN/END line don't matter
+          body=$(printf '%s' "$KEY" | sed -E -e 's/\\n//g' -e 's/-*(BEGIN|END) [A-Z ]*KEY-*//g' | tr -cd 'A-Za-z0-9+/=')
+          (umask 077; { echo "-----BEGIN PRIVATE KEY-----"; printf '%s' "$body" | fold -w 64; echo; echo "-----END PRIVATE KEY-----"; } > "$P8")
+          if ! openssl pkey -in "$P8" -noout 2>/dev/null; then
+            echo "::error title=ASC_KEY_P8 is not a private key::It has ${#body} key characters; Apple's .p8 files have about 200. Paste the whole .p8 file into the secret again."
+            exit 1
+          fi
       - name: Select the newest Xcode 26 and its Metal compiler
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
@@ -55,14 +70,11 @@ jobs:
         env:
           KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ISSUER: ${{ secrets.ASC_ISSUER_ID }}
-          KEY: ${{ secrets.ASC_KEY_P8 }}
           TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -o pipefail
-          mkdir -p ~/.appstoreconnect/private_keys
           P8=~/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8
           trap 'rm -f "$P8"' EXIT
-          (umask 077; printf '%s\n' "$KEY" > "$P8")
           plutil -create xml1 export.plist
           plutil -insert method -string app-store-connect export.plist
           plutil -insert destination -string export export.plist
