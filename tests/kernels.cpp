@@ -24,5 +24,6 @@ void run_kernel(const char *n, void **b, const void *p, int x, int y, int lid) {
     K(k_gainStats, A(half,0), A(half,1), A(float4,2)) K(k_box, A(float4,0), A(float4,1)) K(k_gainFit, A(float4,0))
     K(k_tone, A(half4,0), A(float4,1), A(half,2)) K(k_atrous, A(half,0), A(half,1))
     K(k_finish, A(half4,0), A(half,1), A(half,2), A(half,3), A(uchar4,4))
+    K(k_hdr, A(half,0), A(uchar4,1), A(half4,2))
     __builtin_trap();
 }

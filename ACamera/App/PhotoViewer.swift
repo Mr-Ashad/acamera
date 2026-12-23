@@ -1,10 +1,13 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import VisionKit
 
 /// The last photo, full screen: swipe down to close, pinch or double-tap to zoom, tap to hide the buttons.
 struct PhotoViewer: View {
     let image: UIImage?
+    let file: Data?
+    @State private var full: UIImage?       // every pixel, and HDR
     @Environment(\.dismiss) private var dismiss
     @State private var drag = CGSize.zero
     @State private var closing = false
@@ -18,13 +21,14 @@ struct PhotoViewer: View {
             ZStack {
                 Color.black.opacity(1 - Double(min(pull * 2, 1))).ignoresSafeArea()
                 if let image {
-                    ZoomableImage(image: image, liveText: lensOn, bottomInset: 0,
+                    ZoomableImage(image: full ?? image, liveText: lensOn, bottomInset: 0,
                                   onTap: { withAnimation(.easeOut(duration: 0.2)) { buttonsHidden.toggle() } },
                                   onDrag: { if !closing { drag = $0 } },
                                   onRelease: { distance, speed in
                                       if distance > 120 || speed > 900 { close(screen.size.height) }
                                       else { withAnimation(.snappy(duration: 0.3)) { drag = .zero } }
                                   })
+                        .id(ObjectIdentifier(image))        // a new photo starts unzoomed, without the old one's text
                         .scaleEffect(1 - pull * 0.35)
                         .offset(drag)
                         .ignoresSafeArea()
@@ -33,8 +37,8 @@ struct PhotoViewer: View {
                 }
                 Group {
                     HStack(spacing: 12) {
-                        if let image {
-                            ShareLink(item: Image(uiImage: image), preview: SharePreview("Photo", image: Image(uiImage: image))) { RoundIcon("square.and.arrow.up") }
+                        if let image, let file {
+                            ShareLink(item: PhotoFile(data: file), preview: SharePreview("Photo", image: Image(uiImage: image))) { RoundIcon("square.and.arrow.up") }
                                 .accessibilityLabel("Share")
                         }
                         Button { withAnimation(.snappy) { lensOn.toggle() } } label: { RoundIcon("text.viewfinder", tint: lensOn ? .yellow : .white) }
@@ -52,8 +56,24 @@ struct PhotoViewer: View {
             }
         }
         .statusBarHidden(buttonsHidden)
+        .task(id: image.map(ObjectIdentifier.init)) {       // another photo can finish while this is open
+            full = nil
+            guard let file, let opened = await Self.open(file), !Task.isCancelled else { return }
+            full = opened
+        }
         .presentationBackground(.clear)         // the camera shows through while the photo is pulled away
         .sheet(item: $web) { WebView(page: $0).ignoresSafeArea() }
+    }
+
+    private nonisolated static func open(_ file: Data) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) { decode(file) }.value
+    }
+
+    private nonisolated static func decode(_ file: Data) -> UIImage? {
+        var settings = UIImageReader.Configuration()
+        settings.prefersHighDynamicRange = true
+        settings.preparesImagesForDisplay = true
+        return UIImageReader(configuration: settings).image(data: file)
     }
 
     /// Lets the photo fall off the screen, then removes the empty cover without a second animation.
@@ -66,6 +86,12 @@ struct PhotoViewer: View {
             withTransaction(still) { dismiss() }
         }
     }
+}
+
+/// Shares the photo exactly as saved, HDR included.
+struct PhotoFile: Transferable {
+    let data: Data
+    static var transferRepresentation: some TransferRepresentation { DataRepresentation(exportedContentType: .heic) { $0.data } }
 }
 
 /// UIScrollView gives the exact pinch, pan and bounce people know from Photos.
@@ -101,6 +127,7 @@ struct ZoomableImage: UIViewRepresentable {
             minimumZoomScale = 1; maximumZoomScale = 6
             showsHorizontalScrollIndicator = false; showsVerticalScrollIndicator = false
             contentInsetAdjustmentBehavior = .never
+            picture.preferredImageDynamicRange = .high
             addSubview(picture)
             let once = UITapGestureRecognizer(target: self, action: #selector(tapped))
             let twice = UITapGestureRecognizer(target: self, action: #selector(doubleTapped))
@@ -115,8 +142,11 @@ struct ZoomableImage: UIViewRepresentable {
 
         func show(_ image: UIImage) {
             guard picture.image !== image else { return }
-            setLiveText(false, bottomInset: 0)
+            let old = picture.image?.size, new = image.size
             picture.image = image
+            // the full version of the same picture keeps the zoom and the selected text
+            if let old, new.height > 0, old.height > 0, abs(old.width / old.height - new.width / new.height) < 0.01 { return }
+            setLiveText(false, bottomInset: 0)
             fitted = .zero
             setNeedsLayout()
         }

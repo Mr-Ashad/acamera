@@ -13,7 +13,8 @@ final class CameraModel {
     private(set) var lens: Lens?
     private(set) var isCapturing = false
     private(set) var processing = 0
-    private(set) var lastPhoto: UIImage?
+    private(set) var lastPhoto: UIImage?        // small, for the button; `lastFile` is the photo as saved
+    private(set) var lastFile: Data?
     private(set) var blink = false
     private(set) var ready = false
     var message: String?
@@ -22,6 +23,7 @@ final class CameraModel {
     private(set) var focusMark: FocusMark?
     var mode = Mode.photo { didSet { if mode != oldValue { modeChanged() } } }
     var zoom = 1.0                  // digital zoom within the current lens
+    var hdr = UserDefaults.standard.object(forKey: "hdr") as? Bool ?? true { didSet { UserDefaults.standard.set(hdr, forKey: "hdr") } }
     var bias: Float = 0 { didSet { let b = bias; Task { await service?.setBias(b) } } }
 
     /// Keep shooting while earlier photos process, as far as memory allows.
@@ -50,16 +52,13 @@ final class CameraModel {
     private func modeChanged() {
         still = nil; lensResults = []; tracker = LensTracker()
         updateScannerView()
-        guard ready, let service else { return }
-        let scanner = scanner, on = mode == .lens
-        Task { await service.setScanner(scanner, on: on) }
     }
 
     func pauseScanning(_ paused: Bool) { scanner.update { $0.paused = paused } }
 
     private func updateScannerView() {
-        let zoom = zoom, angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
-        scanner.update { $0.zoom = zoom; $0.angle = angle }
+        let zoom = zoom, reading = mode == .lens, angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
+        scanner.update { $0.zoom = zoom; $0.angle = angle; $0.reading = reading }
     }
 
     private func show(_ found: [LensResult]) {
@@ -81,11 +80,11 @@ final class CameraModel {
             message = CaptureError.noCamera.localizedDescription; return
         }
         do {
-            try await service.start(lens: first)
+            try await service.start(lens: first, scanner: scanner)
             lens = first
             ready = true
             trackRotation(first)
-            if mode == .lens { modeChanged() }
+            updateScannerView()
             motion.start()
             observe()
         } catch { message = error.localizedDescription }
@@ -169,6 +168,7 @@ final class CameraModel {
         Task { try? await Task.sleep(for: .milliseconds(80)); blink = false }
         let night = mode == .night, shake = motion.shake, zoom = zoom
         let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
+        let look = ShotLook(angle: angle, zoom: zoom, hdr: hdr && HDRPhoto.isSupported, seen: scanner.currentBrightness())
         if mode == .lens {
             Task {
                 defer { isCapturing = false }
@@ -184,7 +184,7 @@ final class CameraModel {
         Task {
             let capture: Capture
             do {
-                capture = try await service.capture(night: night, shake: shake, angle: angle, zoom: zoom) {
+                capture = try await service.capture(night: night, shake: shake, look: look) {
                     Task { @MainActor in UIImpactFeedbackGenerator(style: .light).impactOccurred() }     // "you can move now"
                 }
             } catch {
@@ -211,6 +211,7 @@ final class CameraModel {
             data = zoom > 1.01 ? try await Self.crop(original, zoom) : original
         }
         lastPhoto = await Self.preview(data)
+        lastFile = data
         guard await PHPhotoLibrary.requestAuthorization(for: .addOnly) == .authorized else {
             message = "Allow adding to Photos in Settings, or your pictures can't be saved."
             return

@@ -45,6 +45,7 @@ int main(int, char **a) {
     b.night = night; b.meteredISO = (float)mi;
     for (int i = 0; i < b.frameCount; i++) { double d, s; fscanf(f, "%lf %lf", &d, &s); b.exposure[i] = {d, (float)s}; }
     if (fscanf(f, "%f", &b.bias) != 1) b.bias = 0;
+    for (float &s : b.seen) if (fscanf(f, "%f", &s) != 1) s = 0;
     fclose(f);
     static BCDng dng; auto dn = load(dir + "/ref.dng");
     if (!bc_parse_dng(dn.data(), dn.size(), &dng)) { puts("dng parse failed"); return 1; }
@@ -89,5 +90,6 @@ int main(int, char **a) {
     for (size_t i = 0; i < buf.size(); i++) for (size_t j = 0; j < guard - 0 && at((int)i) + bc_buffer_size(p, (int)i) + j < buf[i].data() + buf[i].size(); j++)
         if (at((int)i)[bc_buffer_size(p, (int)i) + j] != 0xAB) { printf("OVERRUN in buffer %zu\n", i); return 1; }
     save(dir + "/out.rgba", at(bc_output_buffer()), (size_t)b.width * b.height * 4);
+    save(dir + "/hdr.f16", at(bc_hdr_buffer()), bc_buffer_size(p, bc_hdr_buffer()));
     bc_pipeline_destroy(p); puts("ok");
 }

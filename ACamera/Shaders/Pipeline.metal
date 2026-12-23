@@ -300,7 +300,7 @@ kernel void k_chroma(device const half4* src [[buffer(0)]], device half4* dst [[
     float y0 = dot(c0, float3(0.25f, 0.5f, 0.25f));
     float2 uv0 = float2(c0.x - c0.y, c0.z - c0.y);
     // noise grows with sqrt(signal): so does the range kernel
-    float s = p.chromaSigma * sqrt(max(y0, 0.0f) + 0.01f) * 10.0f + 0.002f, is2 = 1.0f / (2.0f * s * s);
+    float s = p.chromaSigma * sqrt(max(y0, 0.0f) + p.eps) * 10.0f + 0.002f, is2 = 1.0f / (2.0f * s * s);
     float2 sum = uv0; float n = 1.0f;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
@@ -345,7 +345,7 @@ kernel void k_expose(device const half* lum [[buffer(0)]], device half4* g [[buf
     float3 e, q;
     for (int k = 0; k < 3; k++) {
         float v = encodeGamma(min(l * p.expo[k], 1.0f));
-        float d = (v - 0.5f) / 0.2f;
+        float d = (v - p.fuseMid) / 0.2f;
         e[k] = v;
         q[k] = exp(-0.5f * d * d) + 1e-4f;
     }
@@ -380,7 +380,9 @@ kernel void k_fuse(device const half4* g [[buffer(0)]], device const half4* w [[
     int a = clampi(y0, p.sh) * p.sw, b = clampi(y0 + 1, p.sh) * p.sw, l = clampi(x0, p.sw), r = clampi(x0 + 1, p.sw);
     float3 up = mix(mix(float4(gc[a + l]), float4(gc[a + r]), tx), mix(float4(gc[b + l]), float4(gc[b + r]), tx), ty).xyz;
     float uo = mix(mix(float(oc[a + l]), float(oc[a + r]), tx), mix(float(oc[b + l]), float(oc[b + r]), tx), ty);
-    out[i] = half(uo + dot(v - up, q));
+    // texture gets extra punch, strong edges none: boosting those would draw halos around them
+    float detail = dot(v - up, q), soft = detail / 0.05f;
+    out[i] = half(uo + detail * (1.0f + p.clarity * exp(-soft * soft)));
 }
 
 // Guided-filter statistics of log gain against log luma, so the gain map upsamples without halos.
@@ -388,7 +390,13 @@ kernel void k_gainStats(device const half* lum [[buffer(0)]], device const half*
                         constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     int i = int(gid.y) * p.dw + int(gid.x);
     float l = float(lum[i]);
-    float f = max(decodeGamma(clamp(float(fused[i]), 0.0f, 1.0f)), 1e-6f);
+    // part of the plain global curve mixed back in: keeps the shading that fusion leaves around bright shapes low
+    float s = 0.0f, n = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        float v = encodeGamma(min(l * p.expo[k], 1.0f)), d = (v - p.fuseMid) / 0.2f, w = exp(-0.5f * d * d) + 1e-4f;
+        s += w * v; n += w;
+    }
+    float f = max(decodeGamma(clamp(mix(s / n, float(fused[i]), 0.6f), 0.0f, 1.0f)), 1e-6f);
     float I = log2(l), g = clamp(log2(f / l), log2(p.expo[0]) - 1.0f, log2(p.expo[2]) + 0.5f);
     out[i] = float4(I, g, I * g, I * I);
 }
@@ -412,6 +420,8 @@ kernel void k_tone(device half4* img [[buffer(0)]], device const float4* fit [[b
                    constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     int x = int(gid.x), y = int(gid.y), i = y * p.w + x;
     float4 v = float4(img[i]);
+    float keep = v.w * v.w / (v.w * v.w + p.colorFloor * p.colorFloor + 1e-12f);
+    v = float4(mix(float3(v.w), v.xyz, keep), v.w);      // near black, colour speckle is all there is
     float fx = max((float(x) + 0.5f) / 4.0f - 0.5f, 0.0f), fy = max((float(y) + 0.5f) / 4.0f - 0.5f, 0.0f);
     int x0 = clampi(int(fx), p.sw), y0 = clampi(int(fy), p.sh), x1 = clampi(x0 + 1, p.sw), y1 = clampi(y0 + 1, p.sh);
     float tx = fx - float(x0), ty = fy - float(y0);
@@ -466,7 +476,7 @@ kernel void k_finish(device const half4* img [[buffer(0)]], device const half* b
     float l1 = float(b1[i]), l2 = float(b2[i]), l3 = float(b3[i]);
     float d = p.sharp[0] * coreDetail(v.w - l1, p.core[0], 0.20f) + p.sharp[1] * coreDetail(l1 - l2, p.core[1], 0.06f)
             + p.sharp[2] * coreDetail(l2 - l3, p.core[2], 0.03f);
-    d = 0.12f * tanh(d / 0.12f) * smoothstep(0.0f, 0.12f, v.w) * (1.0f - 0.6f * smoothstep(0.85f, 1.0f, v.w));   // bounded halos
+    d = p.sharpCap * tanh(d / p.sharpCap) * smoothstep(0.0f, 0.12f, v.w) * (1.0f - 0.6f * smoothstep(0.85f, 1.0f, v.w));   // bounded halos
     float yn = clamp(v.w + d, 0.0f, 1.0f);
     float3 c = v.xyz * (yn / max(v.w, 1e-3f));
     c = mix(v.xyz + float3(yn - v.w), c, 0.5f);
@@ -474,4 +484,24 @@ kernel void k_finish(device const half4* img [[buffer(0)]], device const half* b
     float n = fract(52.9829189f * fract(0.06711056f * float(x) + 0.00583715f * float(y))) - 0.5f;
     c = clamp(c * 255.0f + n + 0.5f, 0.0f, 255.0f);
     out[i] = uchar4(uchar(c.x), uchar(c.y), uchar(c.z), uchar(255));
+}
+
+// ---------------------------------------------------------------- HDR
+
+// How much brighter than standard white each area should shine on an HDR screen, at quarter size.
+// Only bright areas light up: more where tone mapping held real scene brightness back, a little on ordinary whites.
+kernel void k_hdr(device const half* lum [[buffer(0)]], device const uchar4* sdr [[buffer(1)]], device half4* out [[buffer(2)]],
+                  constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    int i = int(gid.y) * p.dw + int(gid.x);
+    float s = 0.0f;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            uchar4 c = sdr[clampi(int(gid.y) * 4 + y, p.h) * p.w + clampi(int(gid.x) * 4 + x, p.w)];
+            s += luma3(float3(decodeGamma(float(c.x) / 255.0f), decodeGamma(float(c.y) / 255.0f), decodeGamma(float(c.z) / 255.0f)));
+        }
+    s = max(s / 16.0f, 1e-4f);
+    float held = log2(max(float(lum[i]) * p.expo[1] / s, 1.0f));
+    float stops = smoothstep(0.62f, 0.97f, encodeGamma(min(s, 1.0f))) * min(0.5f + 0.8f * held, 2.0f);
+    float g = exp2(stops);
+    out[i] = half4(float4(g, g, g, 1.0f));
 }

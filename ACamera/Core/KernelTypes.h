@@ -27,5 +27,8 @@ struct KP {
     float blackPoint, contrast, vibrance;
     float sharp[3], core[3];
     float chromaSigma, eps;
+    float fuseMid, clarity; // brightness the fusion prefers; extra mid-size contrast
+    float sharpCap;
+    float colorFloor;       // linear brightness below which colour is mostly noise
 };
 #endif

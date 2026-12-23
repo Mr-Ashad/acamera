@@ -21,6 +21,7 @@ enum ProcessingError: LocalizedError {
 final class BurstProcessor: @unchecked Sendable {
     private let device: MTLDevice
     private let commands: MTLCommandQueue
+    private let images = HDRPhoto.makeContext()
     private var kernels: [String: MTLComputePipelineState] = [:]
     private let queue = DispatchQueue(label: "burst.processing", qos: .userInitiated)
     private let lock = NSLock()
@@ -102,7 +103,7 @@ final class BurstProcessor: @unchecked Sendable {
         guard let pipeline = bc_pipeline_create(&burst.info, calibration, reference) else { throw ProcessingError.unsupported }
         defer { bc_pipeline_destroy(pipeline) }
 
-        let shared: Set<Int> = [Int(bc_gainmap_buffer()), Int(bc_luma_buffer()), Int(bc_output_buffer())]
+        let shared: Set<Int> = [Int(bc_gainmap_buffer()), Int(bc_luma_buffer()), Int(bc_output_buffer()), Int(bc_hdr_buffer())]
         for id in 0..<Int(bc_buffer_count(pipeline)) where id != Int(bc_raw_buffer()) {
             let size = max(bc_buffer_size(pipeline, Int32(id)), 16)
             if let have = work[id], have.length >= size { continue }
@@ -122,7 +123,9 @@ final class BurstProcessor: @unchecked Sendable {
         let levels = calibration.pointee
         let note = String(format: "ANcamera %d frames, black %.0f, white %.0f, scale %g%@, exposure %+.1f",
                           burst.info.frameCount, levels.black.0, levels.white, scale, sure ? "" : " (guess)", burst.info.bias)
-        return try encode(work[Int(bc_output_buffer())]!, burst, note)
+        let gains = work[Int(bc_hdr_buffer())]!.contents()
+        let headroom = burst.hdr ? bc_hdr_headroom(pipeline, gains.assumingMemoryBound(to: UInt16.self)) : 1
+        return try encode(work[Int(bc_output_buffer())]!, gains, headroom, burst, note)
     }
 
     private func execute(_ pipeline: OpaquePointer, stage: Int32) throws {
@@ -162,7 +165,7 @@ final class BurstProcessor: @unchecked Sendable {
         }
     }
 
-    private func encode(_ pixels: MTLBuffer, _ burst: RawBurst, _ note: String) throws -> Data {
+    private func encode(_ pixels: MTLBuffer, _ gains: UnsafeMutableRawPointer, _ headroom: Float, _ burst: RawBurst, _ note: String) throws -> Data {
         var exif = burst.exif
         exif[kCGImagePropertyExifUserComment as String] = note
         let w = Int(burst.info.width), h = Int(burst.info.height)
@@ -178,8 +181,15 @@ final class BurstProcessor: @unchecked Sendable {
             kCGImagePropertyExifDictionary: exif,
             kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFSoftware: "ANcamera", kCGImagePropertyTIFFMake: "Apple", kCGImagePropertyTIFFModel: "iPhone"],
         ]
+        if burst.hdr, let data = HDRPhoto.heic(picture: .init(base: pixels.contents(), width: w, height: h, bytesPerPixel: 4),
+                                               gains: .init(base: gains, width: w / 4, height: h / 4, bytesPerPixel: 8), headroom: headroom,
+                                               zoom: burst.zoom, orientation: orientation, quality: Self.quality, properties: properties, context: images) {
+            return data
+        }
         return try Self.heic(image, zoom: burst.zoom, properties: properties)
     }
+
+    static let quality = 0.94
 
     static func heic(_ image: CGImage, zoom: Double, properties: [CFString: Any]) throws -> Data {
         var image = image
@@ -190,7 +200,7 @@ final class BurstProcessor: @unchecked Sendable {
         let data = NSMutableData()
         guard let file = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil) else { throw ProcessingError.encode }
         var all = properties
-        all[kCGImageDestinationLossyCompressionQuality] = 0.92
+        all[kCGImageDestinationLossyCompressionQuality] = quality
         CGImageDestinationAddImage(file, image, all as CFDictionary)
         guard CGImageDestinationFinalize(file) else { throw ProcessingError.encode }
         return data as Data

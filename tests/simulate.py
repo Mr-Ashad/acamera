@@ -9,7 +9,7 @@ SC = {  # exposure of the reference relative to a normal exposure, noise (S,R), 
  'indoor':  dict(under=1.6, S=4e-3, R=3e-5, ratios=[1]*8+[2], shake=6, night=0),
  'night':   dict(under=1.0, S=1.5e-2, R=3e-4, ratios=[1]*9+[2]*3, shake=10, night=1),
  'single':  dict(under=2.4, S=6e-4, R=2e-6, ratios=[1], shake=0, night=0)}
-c = SC[name]; bias = float(os.environ.get('BIAS', '0')); c['under'] /= 2**bias     # exposure compensation in EV
+c = SC[name]; bias = float(os.environ.get('BIAS', '0')); noise = float(os.environ.get('NOISE', '1')); c['S'] *= noise; c['R'] *= noise**2; c['under'] /= 2**bias     # exposure compensation in EV
 W, H = map(int, os.environ.get('SIZE', '1024x768').split('x')); rng = np.random.default_rng(7)
 d = os.path.join(work, name); os.makedirs(d, exist_ok=True)
 
@@ -39,9 +39,14 @@ hill = 400+40*np.sin(np.arange(740)/90)+15*fractal(740, 740, 1.5, rng)[0]; m = n
 green = np.array([.10,.20,.05])*np.exp(.6*fractal(620, 740, .9, rng))[..., None]; sky = np.where(m[..., None], green, sky)
 lin[wy, wx] = sky; light[wy, wx] = 2.2 if not c['night'] else .25
 light = gaussian_filter(light, 2); scene = lin*light[..., None]
+if os.environ.get('SCENE'):       # a photo to photograph, for judging the look on real motifs
+    ph = np.asarray(Image.open(os.environ['SCENE']).convert('RGB').resize((w2, h2), Image.LANCZOS)).astype(np.float64)/255
+    scene = np.where(ph <= .04045, ph/12.92, ((ph+.055)/1.055)**2.4)*float(os.environ.get('LIGHT', '.45'))
 XYZ = np.array([[.4124564,.3575761,.1804375],[.2126729,.7151522,.0721750],[.0193339,.1191920,.9503041]])
 CM2 = np.array([[.86,-.33,-.09],[-.42,1.26,.17],[-.06,.18,.55]]); CM1 = np.array([[1.05,-.52,-.02],[-.38,1.24,.15],[-.03,.17,.60]])
 cam = scene @ (CM2 @ XYZ).T; neutral = CM2 @ np.array([.95047,1,1.08883]); cam /= neutral[1]; neutral = neutral/neutral[1]
+sharp = cam[..., 1]; blur = float(os.environ.get('BLUR', '0.6'))        # lens and pixel blur in output pixels (sigma)
+if blur: cam = gaussian_filter(cam, (blur*S2, blur*S2, 0))
 yy, xx = np.mgrid[0:H, 0:W].astype(float)
 gmW, gmH = 17, 13; gy, gx = np.mgrid[0:gmH, 0:gmW]; gm = 1+.9*(((gx/(gmW-1)-.5)**2+(gy/(gmH-1)-.5)**2)*2)
 shade = 1/map_coordinates(gm, [(yy+.5)/H*(gmH-1), (xx+.5)/W*(gmW-1)], order=1)
@@ -62,8 +67,12 @@ n = len(c['ratios']); path = np.cumsum(rng.normal(size=(n, 2)), 0)*c['shake']/2;
 with open(d+'/frames.raw', 'wb') as f:
     for k in range(n): f.write(q(frame(k, *path[k], rot[k], c['ratios'][k])).tobytes())
 base = .01
+# the viewfinder: Apple's normal exposure with an ordinary film-like curve
+enc = lambda x: np.where(x <= .0031308, 12.92*x, 1.055*np.maximum(x, 1e-9)**(1/2.4)-.055)
+view = enc(1-np.exp(-1.9*np.maximum(scene[::4, ::4] @ np.array([.2126, .7152, .0722]), 0)*2**bias)); at = (10, 25, 50, 75, 90)
+seen = np.percentile(view, at) if os.environ.get('SEEN', '1') == '1' else [0]*5
 with open(d+'/burst.txt', 'w') as f:
-    f.write(f"{W} {H} {n} {c['night']} {base*c['under']*2**bias} 100 {' '.join(map(str, cfa))}\n"+''.join(f'{base*r} 100\n' for r in c['ratios'])+f'{bias}\n')
+    f.write(f"{W} {H} {n} {c['night']} {base*c['under']*2**bias} 100 {' '.join(map(str, cfa))}\n"+''.join(f'{base*r} 100\n' for r in c['ratios'])+f'{bias} {" ".join(f"{v:.4f}" for v in seen)}\n')
 # a small DNG: colour tags in IFD0, sensor tags in a SubIFD, as iPhones write them
 def ifd(tags, at):
     tags = sorted(tags); body = b''; head = struct.pack('<H', len(tags)); off = at+2+12*len(tags)+4
@@ -94,6 +103,21 @@ lin3 = np.fromfile(d+'/linear.f16', '<f2').reshape(H, W, 4).astype(float)
 gp = [lin3[int(955+i//6*110-60+60)//2-3:int(955+i//6*110)//2+15, int(80+(i%6)*110)//2+15:int(80+(i%6)*110)//2+35, :3].mean((0, 1)) for i in range(18, 23)]
 print('  neutral patches R/G, B/G:', [f'{a[0]/a[1]:.2f} {a[2]/a[1]:.2f}' for a in gp])
 out = np.fromfile(d+'/out.rgba', np.uint8).reshape(H, W, 4)[..., :3]; Image.fromarray(out).save(d+'/out.png')
+# detail against the scene without lens blur: contrast (1 = as in reality, relative to coarse structure) and correlation (noise lowers it)
+def detail(image):
+    a, b = np.log(np.maximum(image, 4e-3)), np.log(np.maximum(gt, 1e-3)); res = []
+    band = lambda v, s: gaussian_filter(v, s)-gaussian_filter(v, s*2) if s else v-gaussian_filter(v, .8)
+    for s in (6, 0, .8, 1.6):
+        u, v = band(a, s)[tex_area], band(b, s)[tex_area]; res.append(((u*v).mean()/(v*v).mean(), np.corrcoef(u, v)[0, 1]))
+    return ', '.join(f'{n} {g/res[0][0]:.2f} (r {c:.2f})' for n, (g, c) in zip(('finest', 'fine', 'medium'), res[1:]))
+cy, cx = H/2, W/2; a, (dx, dy) = rot[ref], path[ref]
+sx = cx+(xx-cx)*np.cos(a)-(yy-cy)*np.sin(a)+dx; sy = cy+(xx-cx)*np.sin(a)+(yy-cy)*np.cos(a)+dy
+gt = map_coordinates(sharp, [sy*S2+.5, sx*S2+.5], order=1, mode='nearest')
+tex_area = np.zeros((H, W), bool); tex_area[700:-10, 10:-10] = 1; tex_area[395:432, 10:-10] = 1
+lum = np.where(out/255. <= .04045, out/255./12.92, ((out/255.+.055)/1.055)**2.4) @ np.array([.2290, .6917, .0793])
+print('  brightness viewfinder', np.round(np.percentile(view, at), 2), 'photo', np.round(np.percentile(enc(lum), at), 2))
+hdr = np.fromfile(d+'/hdr.f16', '<f2').reshape(H//4, W//4, 4)[..., 0]; print(f'  HDR gain: max {hdr.max():.2f}, area above 1.2x {(hdr > 1.2).mean()*100:.0f}%')
+print('  detail kept:', detail(lum)); print('  before tone and sharpening:', detail(lin3[..., :3] @ np.array([.2290, .6917, .0793])))
 nv = lambda x: np.clip(np.where(x <= .0031308, 12.92*x, 1.055*np.maximum(x, 1e-9)**(1/2.4)-.055), 0, 1)
 hh = one; s = np.stack([hh[1::2, 1::2]/neutral[0], (hh[0::2, 1::2]+hh[1::2, 0::2])/2, hh[0::2, 0::2]/neutral[2]], -1)*c['under']/shade[::2, ::2, None]
 Image.fromarray((nv(np.clip(s, 0, 1))*255).astype(np.uint8)).resize((W, H), Image.BICUBIC).save(d+'/single.png')

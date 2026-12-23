@@ -11,6 +11,7 @@ extern "C" {
 #endif
 
 #define BC_FRAMES_MAX 12
+#define BC_SEEN_AT {0.10f, 0.25f, 0.50f, 0.75f, 0.90f}
 
 typedef struct { double duration; float iso; } BCExposure;
 
@@ -47,6 +48,7 @@ typedef struct {
     double meteredDuration;
     float meteredISO;
     float bias;                       // exposure compensation in EV, already part of the metered exposure
+    float seen[5];                    // viewfinder brightness (0...1) at BC_SEEN_AT of its pixels; all 0 = unknown
     bool night;
 } BCBurst;
 
@@ -67,6 +69,8 @@ int bc_raw_buffer(void);              // tightly packed uint16 frames, filled by
 int bc_gainmap_buffer(void);          // filled from bc_gainmap_data
 int bc_luma_buffer(void);             // read back between the two stages
 int bc_output_buffer(void);           // RGBA8, Display P3
+int bc_hdr_buffer(void);              // RGBA16F, width/4 x height/4: linear gain for HDR screens, 1...4
+float bc_hdr_headroom(const BCPipeline *, const uint16_t *gains);     // the largest gain in it
 const float *bc_gainmap_data(const BCPipeline *);
 
 // Between stage 0 and stage 1: analyses the quarter-size luminance and builds stage 1.

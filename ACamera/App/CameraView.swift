@@ -19,7 +19,7 @@ struct CameraView: View {
         }
         .background(Color.black.ignoresSafeArea())
         .sensoryFeedback(.selection, trigger: model.mode)
-        .fullScreenCover(isPresented: $showPhoto) { PhotoViewer(image: model.lastPhoto) }
+        .fullScreenCover(isPresented: $showPhoto) { PhotoViewer(image: model.lastPhoto, file: model.lastFile) }
         .sheet(item: $web) { WebView(page: $0).ignoresSafeArea() }
         .onChange(of: web != nil || showPhoto || model.still != nil) { _, covered in model.pauseScanning(covered) }
         .alert("Camera", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
@@ -36,6 +36,7 @@ struct CameraView: View {
             if model.blink { Color.black }
             if model.mode == .lens { LensMarks(results: model.lensResults) }
             focusOverlay
+            if HDRPhoto.isSupported && model.mode != .lens { hdrSwitch }
             if model.isCapturing && model.mode == .night { holdStill }
             bottomBar
             stillPicture
@@ -72,6 +73,20 @@ struct CameraView: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    private var hdrSwitch: some View {
+        Button { model.hdr.toggle() } label: {
+            Text("HDR").font(.system(size: 13, weight: .bold)).strikethrough(!model.hdr)
+                .foregroundStyle(model.hdr ? Color.yellow : Color.white.opacity(0.7))
+                .padding(.horizontal, 10).frame(height: 30)
+                .background(Color.black.opacity(0.45), in: Capsule())
+                .frame(minWidth: 60, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .sensoryFeedback(.selection, trigger: model.hdr)
+        .accessibilityLabel("HDR").accessibilityValue(model.hdr ? "On" : "Off")
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(6)
     }
 
     private var holdStill: some View {

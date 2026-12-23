@@ -65,6 +65,13 @@ jobs:
             echo "::error title=Build failed::$errors"
             exit 1
           fi
+      - name: Check the HDR photo file
+        if: github.event_name == 'push' && !cancelled()
+        run: |
+          { swiftc ACamera/App/HDRPhoto.swift tests/hdr/main.swift -o hdrtest && ./hdrtest; } > hdr.log 2>&1 && kind=notice || kind=error
+          cat hdr.log
+          text=$(tail -20 hdr.log); text=${text//'%'/'%25'}; echo "::$kind title=HDR photo::${text//$'\n'/'%0A'}"
+          [ $kind = notice ]
       - name: Sign and upload to TestFlight
         if: env.UPLOAD == 'true'
         env:

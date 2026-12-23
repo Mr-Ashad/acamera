@@ -56,16 +56,18 @@ enum LensFinder {
     }
 }
 
-/// Reads the live viewfinder a few times a second. Frames that arrive while it is busy are dropped.
+/// Watches the live viewfinder: how bright it is, so photos can match it, and in Lens mode what is in it.
+/// A few frames a second are enough; those that arrive while it is busy are dropped.
 final class LensScanner: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    struct View { var zoom = 1.0; var angle: CGFloat = 90; var paused = false }
+    struct View { var zoom = 1.0; var angle: CGFloat = 90; var reading = false; var paused = false }
 
     let output = AVCaptureVideoDataOutput()
     var onResults: @Sendable ([LensResult]) -> Void = { _ in }      // set once, before the session starts
     private let queue = DispatchQueue(label: "camera.lens", qos: .userInitiated)
     private let lock = NSLock()
     private var view = View()
-    private var last = ContinuousClock.now - .seconds(10)           // touched only on `queue`
+    private var brightness: (at: ContinuousClock.Instant, levels: [Float])?
+    private var last = ContinuousClock.now - .seconds(10), lastLook = ContinuousClock.now - .seconds(10)     // touched only on `queue`
 
     override init() {
         super.init()
@@ -76,10 +78,39 @@ final class LensScanner: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
 
     func update(_ change: (inout View) -> Void) { lock.withLock { change(&view) } }
 
+    /// The viewfinder's brightness right now, or nothing if it isn't running.
+    func currentBrightness() -> [Float] {
+        lock.withLock { brightness.flatMap { ContinuousClock.now - $0.at < .seconds(2) ? $0.levels : nil } ?? [] }
+    }
+
+    private static func levels(_ pixels: CVPixelBuffer) -> [Float]? {
+        guard CVPixelBufferGetPlaneCount(pixels) > 0 else { return nil }
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixels, 0)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let row = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+        var counts = [Int](repeating: 0, count: 256), total = 0
+        for y in stride(from: 4, to: CVPixelBufferGetHeightOfPlane(pixels, 0), by: 9) {
+            for x in stride(from: 4, to: CVPixelBufferGetWidthOfPlane(pixels, 0), by: 9) { counts[Int(base[y * row + x])] += 1; total += 1 }
+        }
+        guard total > 0 else { return nil }
+        return [0.10, 0.25, 0.50, 0.75, 0.90].map { part in      // BC_SEEN_AT
+            var seen = 0
+            for (value, count) in counts.enumerated() { seen += count; if Double(seen) > part * Double(total) { return Float(value) / 255 } }
+            return 1
+        }
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let view = lock.withLock { self.view }
+        guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if ContinuousClock.now - lastLook > .milliseconds(120) {
+            lastLook = ContinuousClock.now
+            if let levels = Self.levels(pixels) { lock.withLock { brightness = (ContinuousClock.now, levels) } }
+        }
+        guard view.reading, !view.paused else { return }
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
-        guard !view.paused, ContinuousClock.now - last > .milliseconds(hot ? 1000 : 350), let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard ContinuousClock.now - last > .milliseconds(hot ? 1000 : 350) else { return }
         last = ContinuousClock.now
 
         // only what the viewfinder shows
@@ -89,9 +120,11 @@ final class LensScanner: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             let part = CGRect(x: full.midX - w / 2, y: full.midY - h / 2, width: w, height: h).integral
             image = image.cropped(to: part).transformed(by: CGAffineTransform(translationX: -part.minX, y: -part.minY))
         }
-        // frames arrive in portrait; `turns` is how far the phone is turned away from that, in quarter turns clockwise
-        let turns = ((Int((90 - view.angle) / 90) % 4) + 4) % 4
-        let orientation: CGImagePropertyOrientation = [.up, .left, .down, .right][turns]
+        // Most sensors lie sideways: a quarter turn makes their picture portrait. Some front cameras are portrait already.
+        let quarter = { (angle: CGFloat) in ((Int((angle / 90).rounded()) % 4) + 4) % 4 }
+        let upright = quarter(view.angle), portrait = CVPixelBufferGetHeight(pixels) > CVPixelBufferGetWidth(pixels) ? 0 : 1
+        let orientation: CGImagePropertyOrientation = [.up, .right, .down, .left][upright]
+        let turns = (portrait - upright + 4) % 4        // from upright text back to the portrait viewfinder
         guard var found = try? LensFinder.find(VNImageRequestHandler(ciImage: image, orientation: orientation, options: [:]), lines: 3, labels: 1) else { return }
         for i in found.indices where !found[i].box.isEmpty {
             for _ in 0..<turns { let b = found[i].box; found[i].box = CGRect(x: 1 - b.maxY, y: b.minX, width: b.height, height: b.width) }

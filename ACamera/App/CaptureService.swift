@@ -27,11 +27,20 @@ final class RawBurst: @unchecked Sendable {
     let calibration: Data        // DNG of one frame: black level, colour matrices, noise, lens shading
     let angle: CGFloat
     let zoom: Double
+    let hdr: Bool
     let exif: [String: Any]
-    init(frames: MTLBuffer, info: BCBurst, calibration: Data, angle: CGFloat, zoom: Double, exif: [String: Any]) {
+    init(frames: MTLBuffer, info: BCBurst, calibration: Data, angle: CGFloat, zoom: Double, hdr: Bool, exif: [String: Any]) {
         self.frames = frames; self.info = info; self.calibration = calibration
-        self.angle = angle; self.zoom = zoom; self.exif = exif
+        self.angle = angle; self.zoom = zoom; self.hdr = hdr; self.exif = exif
     }
+}
+
+/// What the user saw and chose at the moment of the shot.
+struct ShotLook: Sendable {
+    var angle: CGFloat
+    var zoom: Double
+    var hdr: Bool
+    var seen: [Float]       // viewfinder brightness, see BC_SEEN_AT; empty when unknown
 }
 
 enum Capture: @unchecked Sendable {
@@ -79,7 +88,7 @@ actor CaptureService {
     }
 
     /// One configuration commit, photo output deferred until the preview is on screen (WWDC26 session 303).
-    func start(lens: Lens) throws {
+    func start(lens: Lens, scanner: LensScanner) throws {
         if !configured {
             guard let device = AVCaptureDevice(uniqueID: lens.id) else { throw CaptureError.noCamera }
             session.beginConfiguration()
@@ -89,10 +98,12 @@ actor CaptureService {
             guard session.canAddInput(new), session.canAddOutput(output) else { throw CaptureError.failed("The camera is in use.") }
             session.addInput(new)
             session.addOutput(output)
+            if session.canAddOutput(scanner.output) { session.addOutput(scanner.output) }      // reads the viewfinder's brightness, and codes and text for Lens
             output.maxPhotoQualityPrioritization = .quality
             if #available(iOS 26.0, *) {
                 session.automaticallyRunsDeferredStart = true
                 if output.isDeferredStartSupported { output.isDeferredStartEnabled = true }
+                if scanner.output.isDeferredStartSupported { scanner.output.isDeferredStartEnabled = true }
             }
             input = new
             configured = true
@@ -116,29 +127,9 @@ actor CaptureService {
         if session.canAddInput(new) {
             session.addInput(new); input = new
         } else if let old { session.addInput(old) }
-        turnScannerUpright()
         session.commitConfiguration()
         configureDevice(device)
         prepare()
-    }
-
-    /// Lens reads live frames; the extra output is only there while it is in use, so photos keep the whole camera.
-    func setScanner(_ scanner: LensScanner, on: Bool) {
-        guard configured, on != session.outputs.contains(scanner.output) else { return }
-        session.beginConfiguration()
-        if !on { session.removeOutput(scanner.output) }
-        else if session.canAddOutput(scanner.output) { session.addOutput(scanner.output) }
-        turnScannerUpright()
-        session.commitConfiguration()
-        prepare()
-    }
-
-    private func turnScannerUpright() {
-        for case let video as AVCaptureVideoDataOutput in session.outputs {
-            guard let connection = video.connection(with: .video) else { continue }
-            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
-            if connection.isVideoMirroringSupported { connection.automaticallyAdjustsVideoMirroring = false; connection.isVideoMirrored = false }
-        }
     }
 
     private func configureDevice(_ device: AVCaptureDevice) {
@@ -216,17 +207,17 @@ actor CaptureService {
         _ = ObjCTry { self.output.setPreparedPhotoSettingsArray([self.bracket(format, frames, device)], completionHandler: nil) }
     }
 
-    func capture(night: Bool, shake: Float, angle: CGFloat, zoom: Double, onExposed: @escaping @Sendable () -> Void) async throws -> Capture {
+    func capture(night: Bool, shake: Float, look: ShotLook, onExposed: @escaping @Sendable () -> Void) async throws -> Capture {
         guard session.isRunning, let device = input?.device else { throw CaptureError.failed("The camera is not ready.") }
         if let format = bayerFormat, output.maxBracketedCapturePhotoCount > 0 {
-            do { return .burst(try await captureBurst(device, format, night, shake, angle, zoom, onExposed)) }
+            do { return .burst(try await captureBurst(device, format, night, shake, look, onExposed)) }
             catch { print("RAW burst failed, using the standard capture: \(error.localizedDescription)") }
         }
-        return .processed(try await captureProcessed(angle: angle, onExposed: onExposed), zoom: zoom)
+        return .processed(try await captureProcessed(angle: look.angle, onExposed: onExposed), zoom: look.zoom)
     }
 
-    private func captureBurst(_ device: AVCaptureDevice, _ format: OSType, _ night: Bool, _ shake: Float, _ angle: CGFloat,
-                              _ zoom: Double, _ onExposed: @escaping @Sendable () -> Void) async throws -> RawBurst {
+    private func captureBurst(_ device: AVCaptureDevice, _ format: OSType, _ night: Bool, _ shake: Float, _ look: ShotLook,
+                              _ onExposed: @escaping @Sendable () -> Void) async throws -> RawBurst {
         let f = device.activeFormat, bias = device.exposureTargetBias
         var plan = BCPlanInput(meteredDuration: device.exposureDuration.seconds, minDuration: f.minExposureDuration.seconds,
                                maxDuration: f.maxExposureDuration.seconds, meteredISO: device.iso, minISO: f.minISO, maxISO: f.maxISO,
@@ -273,7 +264,8 @@ actor CaptureService {
         info.meteredISO = plan.meteredISO
         info.bias = bias
         info.night = night
-        return RawBurst(frames: result.buffer, info: info, calibration: result.dng, angle: angle, zoom: zoom, exif: result.exif)
+        if look.seen.count == 5 { info.seen = (look.seen[0], look.seen[1], look.seen[2], look.seen[3], look.seen[4]) }
+        return RawBurst(frames: result.buffer, info: info, calibration: result.dng, angle: look.angle, zoom: look.zoom, hdr: look.hdr, exif: result.exif)
     }
 
     /// A quick ordinary photo for Lens; it is analysed, not saved.
