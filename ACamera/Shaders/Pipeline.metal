@@ -18,6 +18,27 @@ static inline float4 rawCell(device const ushort* raw, constant KP& p, int frame
     return v / p.ratio[frame];
 }
 
+// Stuck pixels: far brighter (or darker) than all eight neighbours of their colour, while the pixels touching them are not.
+// A real point of light always spills onto those, so stars and small lamps stay.
+kernel void k_stuck(device ushort* raw [[buffer(0)]], constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x < 2 || y < 2 || x >= p.w - 2 || y >= p.h - 2) return;
+    int i = p.frame * p.w * p.h + y * p.w + x, w = p.w;
+    float v = float(raw[i]), hi = 0.0f, lo = 65535.0f;
+    for (int dy = -2; dy <= 2; dy += 2)
+        for (int dx = -2; dx <= 2; dx += 2)
+            if (dx != 0 || dy != 0) { float q = float(raw[i + dy * w + dx]); hi = max(hi, q); lo = min(lo, q); }
+    if (v <= hi && v >= lo) return;
+    float black = p.black[(y & 1) * 2 + (x & 1)], level = max((hi - black) * p.invRange, 0.0f);
+    float t = (4.0f * sqrt(p.noiseS * level + p.noiseR) + 0.08f * level) / p.invRange;
+    float over = v > hi ? v - hi : v - lo;
+    if (abs(over) < t) return;
+    float touch = (float(raw[i - 1]) + float(raw[i + 1]) + float(raw[i - w]) + float(raw[i + w])) / 4.0f;
+    float away = (float(raw[i - 2 * w - 1]) + float(raw[i - 2 * w + 1]) + float(raw[i + 2 * w - 1]) + float(raw[i + 2 * w + 1])
+                + float(raw[i - w - 2]) + float(raw[i - w + 2]) + float(raw[i + w - 2]) + float(raw[i + w + 2])) / 8.0f;
+    if ((touch - away) / over < 0.1f) raw[i] = ushort(v > hi ? hi : lo);
+}
+
 // ---------------------------------------------------------------- alignment
 
 kernel void k_gray(device const ushort* raw [[buffer(0)]], device half* out [[buffer(1)]],
@@ -225,18 +246,19 @@ kernel void k_merge(device const ushort* raw [[buffer(0)]], device const int2* f
 
 // ---------------------------------------------------------------- shading, white balance, demosaic
 
+static inline float4 shading(device const float4* gm, constant KP& p, float u, float v) {
+    if (p.gmW < 2 || p.gmH < 2) return float4(1.0f);
+    float fx = u * float(p.gmW - 1), fy = v * float(p.gmH - 1);
+    int x0 = min(int(fx), p.gmW - 2), y0 = min(int(fy), p.gmH - 2);
+    float tx = fx - float(x0), ty = fy - float(y0);
+    int q = y0 * p.gmW + x0;
+    return mix(mix(gm[q], gm[q + 1], tx), mix(gm[q + p.gmW], gm[q + p.gmW + 1], tx), ty);
+}
+
 kernel void k_shade(device half4* img [[buffer(0)]], device const float4* gm [[buffer(1)]],
                     constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     int i = int(gid.y) * p.pw + int(gid.x);
-    float4 g = float4(1.0f);
-    if (p.gmW > 1 && p.gmH > 1) {
-        float fx = (float(gid.x) + 0.5f) / float(p.pw) * float(p.gmW - 1);
-        float fy = (float(gid.y) + 0.5f) / float(p.ph) * float(p.gmH - 1);
-        int x0 = min(int(fx), p.gmW - 2), y0 = min(int(fy), p.gmH - 2);
-        float tx = fx - float(x0), ty = fy - float(y0);
-        int q = y0 * p.gmW + x0;
-        g = mix(mix(gm[q], gm[q + 1], tx), mix(gm[q + p.gmW], gm[q + p.gmW + 1], tx), ty);
-    }
+    float4 g = shading(gm, p, (float(gid.x) + 0.5f) / float(p.pw), (float(gid.y) + 0.5f) / float(p.ph));
     float4 v = float4(img[i]) * g * float4(p.wb[0], p.wb[1], p.wb[2], p.wb[3]);
     img[i] = half4(clamp(v, float4(-0.25f), float4(1.0f)));   // common clip point keeps blown highlights neutral
 }
@@ -293,14 +315,15 @@ kernel void k_rgb(device const half4* m [[buffer(0)]], device const half* green 
 }
 
 // Sparse 3x3 bilateral on colour differences, guided by luma and chroma; run twice with growing step.
-kernel void k_chroma(device const half4* src [[buffer(0)]], device half4* dst [[buffer(1)]],
+kernel void k_chroma(device const half4* src [[buffer(0)]], device half4* dst [[buffer(1)]], device const float4* gm [[buffer(2)]],
                      constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     int x = int(gid.x), y = int(gid.y);
     float3 c0 = float4(src[y * p.w + x]).xyz;
     float y0 = dot(c0, float3(0.25f, 0.5f, 0.25f));
     float2 uv0 = float2(c0.x - c0.y, c0.z - c0.y);
-    // noise grows with sqrt(signal): so does the range kernel
-    float s = p.chromaSigma * sqrt(max(y0, 0.0f) + p.eps) * 10.0f + 0.002f, is2 = 1.0f / (2.0f * s * s);
+    // noise grows with sqrt(signal), and with the light the lens shading correction adds: so does the range kernel
+    float lens = max(shading(gm, p, (float(x) + 0.5f) / float(p.w), (float(y) + 0.5f) / float(p.h)).y, 1.0f);
+    float s = p.chromaSigma * sqrt((max(y0, 0.0f) + p.eps * lens) * lens) * 10.0f + 0.002f, is2 = 1.0f / (2.0f * s * s);
     float2 sum = uv0; float n = 1.0f;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
@@ -336,68 +359,54 @@ kernel void k_luma4(device const half4* img [[buffer(0)]], device half* out [[bu
     out[int(gid.y) * p.dw + int(gid.x)] = half(max(s / 16.0f, 2e-5f));
 }
 
-// ---------------------------------------------------------------- local tone mapping (exposure fusion of synthetic exposures)
+// ---------------------------------------------------------------- local tone mapping
+// Light is adjusted by area, texture is kept: an edge-aware filter splits the picture into areas of light and the detail on them,
+// one lighting curve is applied to the areas, and the detail goes back on top. Areas follow edges, so nothing glows or darkens around them.
 
-kernel void k_expose(device const half* lum [[buffer(0)]], device half4* g [[buffer(1)]], device half4* w [[buffer(2)]],
-                     constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
-    int i = int(gid.y) * p.dw + int(gid.x);
-    float l = float(lum[i]);
-    float3 e, q;
-    for (int k = 0; k < 3; k++) {
-        float v = encodeGamma(min(l * p.expo[k], 1.0f));
-        float d = (v - p.fuseMid) / 0.2f;
-        e[k] = v;
-        q[k] = exp(-0.5f * d * d) + 1e-4f;
-    }
-    q = q / (q.x + q.y + q.z);
-    g[i] = half4(float4(e, 0.0f));
-    w[i] = half4(float4(q, 0.0f));
+// Same as toned() in BurstCore.cpp, before the contrast curve. Linear in, linear out.
+static inline float lighting(float l, constant KP& p) {
+    float x = l * p.expo;
+    x *= 1.0f + p.lift * exp(-x / 0.05f);
+    float r = x / p.shoulder;
+    return x / pow(1.0f + r * r * r, 1.0f / 3.0f);
 }
 
-kernel void k_down4(device const half4* src [[buffer(0)]], device half4* dst [[buffer(1)]],
-                    constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
-    float4 s = float4(0.0f); float n = 0.0f;
-    for (int y = -2; y <= 2; y++)
-        for (int x = -2; x <= 2; x++) {
-            float wx = x == 0 ? 6.0f : (abs(x) == 1 ? 4.0f : 1.0f), wy = y == 0 ? 6.0f : (abs(y) == 1 ? 4.0f : 1.0f);
-            s += wx * wy * float4(src[clampi(int(gid.y) * 2 + y, p.sh) * p.sw + clampi(int(gid.x) * 2 + x, p.sw)]);
-            n += wx * wy;
+kernel void k_baseStats(device const half* lum [[buffer(0)]], device float4* out [[buffer(1)]],
+                        constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    float a = 0.0f, b = 0.0f;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            float I = log2(float(lum[clampi(int(gid.y) * 4 + y, p.sh) * p.sw + clampi(int(gid.x) * 4 + x, p.sw)]));
+            a += I; b += I * I;
         }
-    dst[int(gid.y) * p.dw + int(gid.x)] = half4(s / n);
+    out[int(gid.y) * p.dw + int(gid.x)] = float4(a / 16.0f, b / 16.0f, 0.0f, 0.0f);
 }
 
-// Collapses one pyramid level. flag = 1 at the coarsest level. src size = coarser level, dst size = this level.
-kernel void k_fuse(device const half4* g [[buffer(0)]], device const half4* w [[buffer(1)]], device const half4* gc [[buffer(2)]],
-                   device const half* oc [[buffer(3)]], device half* out [[buffer(4)]],
-                   constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+kernel void k_baseFit(device float4* buf [[buffer(0)]], constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     int i = int(gid.y) * p.dw + int(gid.x);
-    float3 v = float4(g[i]).xyz, q = float4(w[i]).xyz;
-    q = q / max(q.x + q.y + q.z, 1e-4f);
-    if (p.flag == 1) { out[i] = half(dot(v, q)); return; }
-    float fx = float(gid.x) * 0.5f, fy = float(gid.y) * 0.5f;
-    int x0 = int(fx), y0 = int(fy);
+    float4 m = buf[i];
+    float var = max(m.y - m.x * m.x, 0.0f), a = var / (var + p.eps);
+    buf[i] = float4(a, m.x * (1.0f - a), 0.0f, 0.0f);
+}
+
+kernel void k_relight(device const half* lum [[buffer(0)]], device const float4* fit [[buffer(1)]], device half* out [[buffer(2)]],
+                      constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    int i = int(gid.y) * p.dw + int(gid.x);
+    float fx = max((float(gid.x) + 0.5f) / 4.0f - 0.5f, 0.0f), fy = max((float(gid.y) + 0.5f) / 4.0f - 0.5f, 0.0f);
+    int x0 = clampi(int(fx), p.sw), y0 = clampi(int(fy), p.sh), x1 = clampi(x0 + 1, p.sw), y1 = clampi(y0 + 1, p.sh);
     float tx = fx - float(x0), ty = fy - float(y0);
-    int a = clampi(y0, p.sh) * p.sw, b = clampi(y0 + 1, p.sh) * p.sw, l = clampi(x0, p.sw), r = clampi(x0 + 1, p.sw);
-    float3 up = mix(mix(float4(gc[a + l]), float4(gc[a + r]), tx), mix(float4(gc[b + l]), float4(gc[b + r]), tx), ty).xyz;
-    float uo = mix(mix(float(oc[a + l]), float(oc[a + r]), tx), mix(float(oc[b + l]), float(oc[b + r]), tx), ty);
-    // texture gets extra punch, strong edges none: boosting those would draw halos around them
-    float detail = dot(v - up, q), soft = detail / 0.05f;
-    out[i] = half(uo + detail * (1.0f + p.clarity * exp(-soft * soft)));
+    float4 ab = mix(mix(fit[y0 * p.sw + x0], fit[y0 * p.sw + x1], tx), mix(fit[y1 * p.sw + x0], fit[y1 * p.sw + x1], tx), ty);
+    float I = log2(float(lum[i])), base = ab.x * I + ab.y, detail = I - base, soft = detail / 0.8f;
+    float area = exp2(base);
+    out[i] = half(log2(lighting(area, p) / area) + p.clarity * detail * exp(-soft * soft));     // gain in stops
 }
 
 // Guided-filter statistics of log gain against log luma, so the gain map upsamples without halos.
-kernel void k_gainStats(device const half* lum [[buffer(0)]], device const half* fused [[buffer(1)]], device float4* out [[buffer(2)]],
+kernel void k_gainStats(device const half* lum [[buffer(0)]], device const half* gain [[buffer(1)]], device float4* out [[buffer(2)]],
                         constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     int i = int(gid.y) * p.dw + int(gid.x);
     float l = float(lum[i]);
-    // part of the plain global curve mixed back in: keeps the shading that fusion leaves around bright shapes low
-    float s = 0.0f, n = 0.0f;
-    for (int k = 0; k < 3; k++) {
-        float v = encodeGamma(min(l * p.expo[k], 1.0f)), d = (v - p.fuseMid) / 0.2f, w = exp(-0.5f * d * d) + 1e-4f;
-        s += w * v; n += w;
-    }
-    float f = max(decodeGamma(clamp(mix(s / n, float(fused[i]), 0.6f), 0.0f, 1.0f)), 1e-6f);
-    float I = log2(l), g = clamp(log2(f / l), log2(p.expo[0]) - 1.0f, log2(p.expo[2]) + 0.5f);
+    float I = log2(l), g = float(gain[i]);
     out[i] = float4(I, g, I * g, I * I);
 }
 
@@ -426,7 +435,7 @@ kernel void k_tone(device half4* img [[buffer(0)]], device const float4* fit [[b
     int x0 = clampi(int(fx), p.sw), y0 = clampi(int(fy), p.sh), x1 = clampi(x0 + 1, p.sw), y1 = clampi(y0 + 1, p.sh);
     float tx = fx - float(x0), ty = fy - float(y0);
     float4 ab = mix(mix(fit[y0 * p.sw + x0], fit[y0 * p.sw + x1], tx), mix(fit[y1 * p.sw + x0], fit[y1 * p.sw + x1], tx), ty);
-    float gain = exp2(clamp(ab.x * log2(max(v.w, 2e-5f)) + ab.y, log2(p.expo[0]) - 1.0f, log2(p.expo[2]) + 0.5f));
+    float gain = exp2(clamp(ab.x * log2(max(v.w, 2e-5f)) + ab.y, -6.0f, log2(p.expo * (1.0f + p.lift)) + 0.5f));
     float3 c = v.xyz * gain;
     // dehaze: pull down the darkest values, leave the rest alone
     float l = v.w * gain, lb = max(l - p.blackPoint * exp(-l / (6.0f * p.blackPoint + 1e-5f)), 0.0f);
@@ -435,7 +444,7 @@ kernel void k_tone(device half4* img [[buffer(0)]], device const float4* fit [[b
     float top = max(c.x, max(c.y, c.z));
     if (top > 0.8f) {
         float t = 0.8f + 0.2f * (1.0f - exp(-(top - 0.8f) / 0.2f));
-        c = mix(c * (t / top), float3(t), smoothstep(0.9f, 2.5f, top));
+        c = mix(c * (t / top), float3(t), smoothstep(1.3f, 3.0f, top));
     }
     for (int k = 0; k < 3; k++) {
         float e = encodeGamma(clamp(c[k], 0.0f, 1.0f));
@@ -445,7 +454,8 @@ kernel void k_tone(device half4* img [[buffer(0)]], device const float4* fit [[b
     float yy = luma3(c), mx = max(c.x, max(c.y, c.z)), mn = min(c.x, min(c.y, c.z)), sat = (mx - mn) / (mx + 1e-3f);
     float cool = clamp((max(c.y, c.z) - c.x) / (mx + 1e-3f) * 2.0f, 0.0f, 1.0f);
     float skin = smoothstep(0.0f, 0.08f, c.x - c.y) * smoothstep(-0.02f, 0.05f, c.y - c.z);
-    float boost = 1.0f + p.vibrance * (1.0f - sat) * (1.0f + cool) * (1.0f - 0.7f * skin);
+    float boost = 1.0f + p.vibrance * (1.0f - sat) * (1.0f + cool) * (1.0f - 0.7f * skin)
+                      * (1.0f - smoothstep(0.55f, 0.9f, yy));      // sunlit leaves turn neon otherwise
     c = clamp(mix(float3(yy), c, boost), 0.0f, 1.0f);
     float yo = luma3(c);
     img[i] = half4(float4(c, yo));
@@ -469,13 +479,14 @@ kernel void k_atrous(device const half* src [[buffer(0)]], device half* dst [[bu
 static inline float coreDetail(float d, float t, float big) { float a = d * d; return d * a / (a + t * t + 1e-9f) / (1.0f + a / (big * big)); }
 
 kernel void k_finish(device const half4* img [[buffer(0)]], device const half* b1 [[buffer(1)]], device const half* b2 [[buffer(2)]],
-                     device const half* b3 [[buffer(3)]], device uchar4* out [[buffer(4)]],
+                     device const half* b3 [[buffer(3)]], device uchar4* out [[buffer(4)]], device const float4* gm [[buffer(5)]],
                      constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     int x = int(gid.x), y = int(gid.y), i = y * p.w + x;
     float4 v = float4(img[i]);
     float l1 = float(b1[i]), l2 = float(b2[i]), l3 = float(b3[i]);
-    float d = p.sharp[0] * coreDetail(v.w - l1, p.core[0], 0.20f) + p.sharp[1] * coreDetail(l1 - l2, p.core[1], 0.06f)
-            + p.sharp[2] * coreDetail(l2 - l3, p.core[2], 0.03f);
+    float lens = sqrt(max(shading(gm, p, (float(x) + 0.5f) / float(p.w), (float(y) + 0.5f) / float(p.h)).y, 1.0f));   // corners are noisier
+    float d = (p.sharp[0] * coreDetail(v.w - l1, p.core[0] * lens, 0.20f) + p.sharp[1] * coreDetail(l1 - l2, p.core[1] * lens, 0.06f)
+             + p.sharp[2] * coreDetail(l2 - l3, p.core[2] * lens, 0.03f)) / lens;
     d = p.sharpCap * tanh(d / p.sharpCap) * smoothstep(0.0f, 0.12f, v.w) * (1.0f - 0.6f * smoothstep(0.85f, 1.0f, v.w));   // bounded halos
     float yn = clamp(v.w + d, 0.0f, 1.0f);
     float3 c = v.xyz * (yn / max(v.w, 1e-3f));
@@ -500,7 +511,7 @@ kernel void k_hdr(device const half* lum [[buffer(0)]], device const uchar4* sdr
             s += luma3(float3(decodeGamma(float(c.x) / 255.0f), decodeGamma(float(c.y) / 255.0f), decodeGamma(float(c.z) / 255.0f)));
         }
     s = max(s / 16.0f, 1e-4f);
-    float held = log2(max(float(lum[i]) * p.expo[1] / s, 1.0f));
+    float held = log2(max(float(lum[i]) * p.expo / s, 1.0f));
     float stops = smoothstep(0.62f, 0.97f, encodeGamma(min(s, 1.0f))) * min(0.5f + 0.8f * held, 2.0f);
     float g = exp2(stops);
     out[i] = half4(float4(g, g, g, 1.0f));

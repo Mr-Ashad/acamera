@@ -121,8 +121,8 @@ final class BurstProcessor: @unchecked Sendable {
         try execute(pipeline, stage: 1)
         // kept in the file so a colour problem can be traced from the photo alone
         let levels = calibration.pointee
-        let note = String(format: "ANcamera %d frames, black %.0f, white %.0f, scale %g%@, exposure %+.1f",
-                          burst.info.frameCount, levels.black.0, levels.white, scale, sure ? "" : " (guess)", burst.info.bias)
+        let note = String(format: "ANcamera %d frames, black %.0f, white %.0f, scale %g%@, exposure %+.1f, corners x%.1f",
+                          burst.info.frameCount, levels.black.0, levels.white, scale, sure ? "" : " (guess)", burst.info.bias, bc_corner_gain(calibration))
         let gains = work[Int(bc_hdr_buffer())]!.contents()
         let headroom = burst.hdr ? bc_hdr_headroom(pipeline, gains.assumingMemoryBound(to: UInt16.self)) : 1
         return try encode(work[Int(bc_output_buffer())]!, gains, headroom, burst, note)

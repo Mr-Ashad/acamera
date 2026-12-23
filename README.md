@@ -7,8 +7,8 @@ ACamera is an iPhone camera that builds each photo from a burst of RAW frames, u
 1. **Plan**: 5-12 frames, deliberately underexposed to protect highlights, plus longer frames for clean shadows when your hand is steady (HDR+ with bracketing).
 2. **Capture**: Bayer RAW brackets, straight from the sensor, skipping Apple's processing.
 3. **Align and merge**: 4-level tile alignment, then a per-frequency merge that rejects anything that moved.
-4. **Finish**: lens shading, white balance, demosaic, colour noise removal, local tone mapping by exposure fusion, dehaze, S-curve, vibrance that spares skin tones, three-scale sharpening.
-5. **Match the viewfinder**: the photo's brightness follows what the live view showed, a little brighter. Night keeps dark skies and the colour of the lamps.
+4. **Finish**: stuck pixels, lens shading (iPhones store it as a formula in the DNG), white balance, demosaic, colour noise removal, edge-aware local tone mapping, dehaze, S-curve, vibrance that spares skin tones, three-scale sharpening.
+5. **Match the viewfinder**: one lighting curve for every photo, fitted to what the live view showed, a little brighter. Night keeps dark skies and the colour of the lamps.
 6. **Save**: HEIC in Display P3, to Photos. With HDR on (the switch at the top, iOS 18 and later) the file also holds a gain map, so bright areas shine on HDR screens and the photo looks normal everywhere else.
 
 If a camera has no Bayer RAW, the app falls back to Apple's standard capture and saves that instead.
@@ -53,7 +53,8 @@ The look is set in `bc_auto_tone` in `ACamera/Core/BurstCore.cpp` (brightness, c
     pip install ziglang numpy scipy pillow
     sh tests/build.sh "python -m ziglang c++" harness.exe
     python tests/simulate.py harness.exe work hdr      # or indoor, night, single; BIAS=1 brightens by 1 EV, RAWSCALE=1 tests 12-bit samples,
-                                                       # SEEN=0 ignores the viewfinder, SCENE=photo.png photographs a picture, NOISE=0.3 is a cleaner sensor
+                                                       # SEEN=0 ignores the viewfinder, SCENE=photo.png photographs a picture, NOISE=0.3 is a cleaner sensor,
+                                                       # LENS=map describes the lens shading as a map instead of a formula
 
 The HDR photo file is checked on the Mac of every push build (`tests/hdr`).
 

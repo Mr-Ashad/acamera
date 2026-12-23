@@ -49,9 +49,13 @@ sharp = cam[..., 1]; blur = float(os.environ.get('BLUR', '0.6'))        # lens a
 if blur: cam = gaussian_filter(cam, (blur*S2, blur*S2, 0))
 yy, xx = np.mgrid[0:H, 0:W].astype(float)
 gmW, gmH = 17, 13; gy, gx = np.mgrid[0:gmH, 0:gmW]; gm = 1+.9*(((gx/(gmW-1)-.5)**2+(gy/(gmH-1)-.5)**2)*2)
-shade = 1/map_coordinates(gm, [(yy+.5)/H*(gmH-1), (xx+.5)/W*(gmW-1)], order=1)
+# real iPhones (here an XS) describe lens shading as a formula and leave the corners 3.4 times darker; LENS=map tests the other way DNG files do it
+K = (1.512, 4.192, -9.238, 8.718, -2.75); formula = os.environ.get('LENS', 'formula') == 'formula'
+r2 = (((xx+.5)/W-.5)**2*W*W+((yy+.5)/H-.5)**2*H*H)/((W*W+H*H)/4)
+shade = 1/(1+sum(k*r2**(i+1) for i, k in enumerate(K))) if formula else 1/map_coordinates(gm, [(yy+.5)/H*(gmH-1), (xx+.5)/W*(gmW-1)], order=1)
 cfa = [2,1,1,0]; black, white = 528, 4095
 scale = int(os.environ.get('RAWSCALE', '4'))     # iPhones deliver 14-bit samples while the DNG describes 12-bit ones; 1 = same scale
+STUCK = np.random.default_rng(3).integers((20, 20), (H-20, W-20), (12, 2))
 def frame(k, dx, dy, rot, ratio, noise=True):
     cy, cx = H/2, W/2; sx = cx+(xx-cx)*np.cos(rot)-(yy-cy)*np.sin(rot)+dx; sy = cy+(xx-cx)*np.sin(rot)+(yy-cy)*np.cos(rot)+dy
     out = np.zeros((H, W)); bx, by = 700+14*k, 250+5*k; ball = (sx-bx)**2+(sy-by)**2 < 45**2
@@ -60,6 +64,7 @@ def frame(k, dx, dy, rot, ratio, noise=True):
         v = map_coordinates(ch, [sy[a::2, b::2]*S2+.5, sx[a::2, b::2]*S2+.5], order=1, mode='nearest')
         v = np.where(ball[a::2, b::2], [.30,.12,.05][cfa[i]]*neutral[cfa[i]], v); out[a::2, b::2] = v
     x = out*shade/c['under']*ratio
+    if noise: x[STUCK[:, 0], STUCK[:, 1]] += .25     # stuck pixels, always in the same place on the sensor
     if noise: x = x+rng.normal(size=x.shape)*np.sqrt(c['S']*np.maximum(x, 0)+c['R'])
     return x
 q = lambda x: np.clip(np.round((x*(white-black)+black)*scale), 0, white*scale).astype('<u2')
@@ -85,7 +90,8 @@ ops = struct.pack('>I', 4)
 for i in range(4):
     body = struct.pack('>10I', i>>1, i&1, H, W, 0, 1, 2, 2, gmH, gmW)+struct.pack('>4dI', 1/(gmH-1), 1/(gmW-1), 0, 0, 1)+gm.astype('>f4').tobytes()
     ops += struct.pack('>4I', 9, 0x01030000, 0, len(body))+body
-sub = [(50713,3,2,struct.pack('<HH',2,2)),(50714,3,4,struct.pack('<4H',*[black]*4)),(50717,4,1,struct.pack('<I',white)),(51009,7,len(ops),ops)]
+vig = struct.pack('>I', 1)+struct.pack('>4I', 3, 0x01030000, 0, 56)+struct.pack('>7d', *K, .5, .5)
+sub = [(256,4,1,struct.pack('<I',W)),(257,4,1,struct.pack('<I',H)),(50713,3,2,struct.pack('<HH',2,2)),(50714,3,4,struct.pack('<4H',*[black]*4)),(50717,4,1,struct.pack('<I',white)),(51022,7,len(vig),vig) if formula else (51009,7,len(ops),ops)]
 top = lambda p: [(330,4,1,struct.pack('<I',p)),(50721,10,9,rat(CM1)),(50722,10,9,rat(CM2)),(50728,5,3,rat(neutral)),(50778,3,1,struct.pack('<H',17)),(50779,3,1,struct.pack('<H',21)),
                  (51041,12,2,struct.pack('<2d',c['S'],c['R']))]
 p = 8+len(ifd(top(0), 8)); open(d+'/ref.dng', 'wb').write(b'II'+struct.pack('<HI', 42, 8)+ifd(top(p), 8)+ifd(sub, p))
@@ -112,12 +118,20 @@ def detail(image):
     return ', '.join(f'{n} {g/res[0][0]:.2f} (r {c:.2f})' for n, (g, c) in zip(('finest', 'fine', 'medium'), res[1:]))
 cy, cx = H/2, W/2; a, (dx, dy) = rot[ref], path[ref]
 sx = cx+(xx-cx)*np.cos(a)-(yy-cy)*np.sin(a)+dx; sy = cy+(xx-cx)*np.sin(a)+(yy-cy)*np.cos(a)+dy
+cam_ = map_coordinates(cam[..., 1], [sy*S2+.5, sx*S2+.5], order=1, mode='nearest')
 gt = map_coordinates(sharp, [sy*S2+.5, sx*S2+.5], order=1, mode='nearest')
 tex_area = np.zeros((H, W), bool); tex_area[700:-10, 10:-10] = 1; tex_area[395:432, 10:-10] = 1
 lum = np.where(out/255. <= .04045, out/255./12.92, ((out/255.+.055)/1.055)**2.4) @ np.array([.2290, .6917, .0793])
 print('  brightness viewfinder', np.round(np.percentile(view, at), 2), 'photo', np.round(np.percentile(enc(lum), at), 2))
 hdr = np.fromfile(d+'/hdr.f16', '<f2').reshape(H//4, W//4, 4)[..., 0]; print(f'  HDR gain: max {hdr.max():.2f}, area above 1.2x {(hdr > 1.2).mean()*100:.0f}%')
 print('  detail kept:', detail(lum)); print('  before tone and sharpening:', detail(lin3[..., :3] @ np.array([.2290, .6917, .0793])))
+# even light: on plain surfaces equal scene brightness must give equal photo brightness, whatever is next to it
+e = gaussian_filter(enc(lum), 4); t = np.log2(np.maximum(gaussian_filter(gt, 4), 1e-3)); flat = np.zeros((H, W), bool)
+flat[12:375, 12:490] = 1; flat[20:370, 40:450] = 0; flat[530:655, 640:700] = 1; flat[450:680, 725:1010] = 1
+if not os.environ.get('SCENE'):
+    b = np.round(t[flat]*5); v = e[flat]; r = np.concatenate([v[b == k]-v[b == k].mean() for k in np.unique(b) if (b == k).sum() > 200]); print(f'  uneven light on plain surfaces: {r.std()*100:.1f} %, worst {np.percentile(np.abs(r), 99)*100:.1f} %')
+    print('  corner light: linear, corners / centre against the truth', [f'{(lin3[a, b, 1].mean()/cam_[a, b].mean())/(lin3[H//2-20:H//2+20, 500:540, 1].mean()/cam_[H//2-20:H//2+20, 500:540].mean()):.2f}' for a, b in ((slice(4, 20), slice(4, 30)), (slice(4, 20), slice(-30, -4)), (slice(-24, -4), slice(4, 30)), (slice(-24, -4), slice(-30, -4)))])
+diff = [abs(out[y-1:y+2, x-1:x+2].astype(int)-np.median(out[y-6:y+7, x-6:x+7].reshape(-1, 3), 0)).max() for y, x in STUCK]; print('  stuck pixels left visible:', sum(v > 60 for v in diff), 'of', len(diff))
 nv = lambda x: np.clip(np.where(x <= .0031308, 12.92*x, 1.055*np.maximum(x, 1e-9)**(1/2.4)-.055), 0, 1)
 hh = one; s = np.stack([hh[1::2, 1::2]/neutral[0], (hh[0::2, 1::2]+hh[1::2, 0::2])/2, hh[0::2, 0::2]/neutral[2]], -1)*c['under']/shade[::2, ::2, None]
 Image.fromarray((nv(np.clip(s, 0, 1))*255).astype(np.uint8)).resize((W, H), Image.BICUBIC).save(d+'/single.png')

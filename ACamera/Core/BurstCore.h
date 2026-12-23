@@ -66,6 +66,7 @@ void bc_pipeline_destroy(BCPipeline *);
 int bc_buffer_count(const BCPipeline *);
 size_t bc_buffer_size(const BCPipeline *, int id);
 int bc_raw_buffer(void);              // tightly packed uint16 frames, filled by the caller
+float bc_corner_gain(const BCDng *);  // how much the lens shading correction brightens the corners
 int bc_gainmap_buffer(void);          // filled from bc_gainmap_data
 int bc_luma_buffer(void);             // read back between the two stages
 int bc_output_buffer(void);           // RGBA8, Display P3

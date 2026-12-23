@@ -150,12 +150,12 @@ int bc_pick_reference(const uint16_t *frames, const BCBurst *b) {
 enum {
     B_RAW, B_GAINMAP, B_MERGED, B_FLOW, B_FULL4A, B_FULL4B, B_FULL1, B_LUMA, B_FITA, B_FITB, B_OUT, B_HDR,
     B_REFPYR, B_ALTPYR = B_REFPYR + 4, B_FLOWPYR = B_ALTPYR + 4,
-    B_G = B_FLOWPYR + 4, B_W = B_G + 8, B_O = B_W + 8, B_COUNT = B_O + 8
+    B_LIGHT = B_FLOWPYR + 4, B_COUNT
 };
 
 static const char *const kKernels[] = {
-    "k_gray", "k_down", "k_align", "k_merge", "k_shade", "k_green", "k_rgb", "k_chroma", "k_color", "k_luma4",
-    "k_expose", "k_down4", "k_fuse", "k_gainStats", "k_box", "k_gainFit", "k_tone", "k_atrous", "k_finish", "k_hdr"};
+    "k_stuck", "k_gray", "k_down", "k_align", "k_merge", "k_shade", "k_green", "k_rgb", "k_chroma", "k_color", "k_luma4",
+    "k_baseStats", "k_baseFit", "k_relight", "k_gainStats", "k_box", "k_gainFit", "k_tone", "k_atrous", "k_finish", "k_hdr"};
 int bc_kernel_count(void) { return (int)(sizeof(kKernels) / sizeof(kKernels[0])); }
 const char *bc_kernel_name(int i) { return kKernels[i]; }
 
@@ -272,6 +272,7 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
     }
     pl->need(B_FLOW, (size_t)tx[0] * ty[0] * 8 * p.nFrames);
 
+    for (int f = 0; f < p.nFrames; f++) { KP q = p; q.frame = f; pl->add(0, "k_stuck", q, p.w, p.h, {{B_RAW, 0}}); }
     auto pyramid = [&](int frame, int id) {
         KP q = p; q.frame = frame;
         pl->add(0, "k_gray", q, p.pw, p.ph, {{B_RAW, 0}, {id, 0}});
@@ -311,7 +312,7 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
         q.eps = 0.01f + std::min(p.noiseR / std::max(p.noiseS, 1e-8f), 0.02f);     // read noise, in units of brightness
         int from = B_FULL4A, to = B_FULL4B;
         for (int step : b->night ? std::vector<int>{2, 4, 8, 14} : std::vector<int>{2, 5}) {
-            q.step = step; pl->add(0, "k_chroma", q, p.w, p.h, {{from, 0}, {to, 0}});
+            q.step = step; pl->add(0, "k_chroma", q, p.w, p.h, {{from, 0}, {to, 0}, {B_GAINMAP, 0}});
             std::swap(from, to);
         }
     }
@@ -320,12 +321,8 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
         KP q = p; q.dw = p.w / 4; q.dh = p.h / 4;
         pl->need(B_LUMA, (size_t)q.dw * q.dh * 2); pl->need(B_HDR, (size_t)q.dw * q.dh * 8);
         pl->add(0, "k_luma4", q, q.dw, q.dh, {{B_FULL4A, 0}, {B_LUMA, 0}});
-        // reserve stage 1 working memory now so the app allocates once
-        int w = q.dw, h = q.dh;
-        for (int l = 0; l < 8; l++) {
-            pl->need(B_G + l, (size_t)w * h * 8); pl->need(B_W + l, (size_t)w * h * 8); pl->need(B_O + l, (size_t)w * h * 2);
-            w = std::max(1, (w + 1) / 2); h = std::max(1, (h + 1) / 2);
-        }
+        // stage 1 working memory, reserved now so the app allocates once
+        pl->need(B_LIGHT, (size_t)q.dw * q.dh * 2);
         pl->need(B_FITA, (size_t)q.dw * q.dh * 16); pl->need(B_FITB, (size_t)q.dw * q.dh * 16);
     }
     return pl;
@@ -341,14 +338,11 @@ static float encoded(float x) { return x <= 0.0031308f ? 12.92f * x : 1.055f * s
 
 static float decoded(float x) { return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f); }
 
-// What the fusion and the tone curve will make of an area of linear brightness l (the GPU adds only local detail).
+// What the lighting curve (see lighting() in Pipeline.metal) and the contrast curve make of an area of linear brightness l.
 static float toned(float l, const KP &p) {
-    float sum = 0, weight = 0;
-    for (float e : p.expo) {
-        const float v = encoded(std::min(l * e, 1.0f)), d = (v - p.fuseMid) / 0.2f, w = std::exp(-0.5f * d * d) + 1e-4f;
-        sum += w * v; weight += w;
-    }
-    const float v = sum / weight;
+    float x = l * p.expo;
+    x *= 1 + p.lift * std::exp(-x / 0.05f);
+    const float r = x / p.shoulder, v = encoded(std::min(x / std::cbrt(1 + r * r * r), 1.0f));
     return v - p.contrast * std::sin(6.2831853f * v);
 }
 
@@ -365,47 +359,46 @@ void bc_auto_tone(BCPipeline *pl, const uint16_t *lum) {
     for (size_t i = v.size() / 20; i < v.size() * 95 / 100; i++, cnt++) logSum += std::log(v[i]);
     const float key = (float)std::exp(logSum / (double)std::max<size_t>(cnt, 1));
 
-    // u restores what the light meter asked for; the scene itself then decides how far to lift the shadows
-    const float u = pl->underexposure;
-    // exposure compensation moves the brightness goal, otherwise the automatic tone would cancel it
-    const float goal = pl->brightness;
-    float lng = std::clamp((pl->night ? 0.17f : 0.33f) * goal / key, u * 0.8f, u * (pl->night ? 3.0f : 6.0f));
-    float sht = std::clamp(std::clamp(0.85f * goal, 0.2f, 1.3f) / pct(0.995), 0.7f, std::min(u, lng));
-    lng = std::min(lng, sht * 12.0f);
-    auto expose = [&](float high) {
-        lng = high; sht = std::min(sht, lng);
-        p.expo[0] = sht; p.expo[1] = std::sqrt(sht * lng); p.expo[2] = lng;
+    // One lighting curve for every photo, with only three things fitted: overall light, extra light for shadows, and the level of whites.
+    // Contrast stays the same from shot to shot, so photos of one place look like they belong together.
+    const float u = pl->underexposure;      // restores what the light meter asked for
+    p.contrast = pl->night ? 0.045f : 0.05f;
+    p.lift = pl->night ? 0.3f : 0.6f;
+    float whitest = 1;
+    auto light = [&](float e) {
+        p.expo = e;
+        // The brightest areas end at `white`. Where a scene holds far more range than a photo, as with a window in a room,
+        // that is below paper white: skies keep their colour and clouds, and HDR screens add the light back.
+        const float top = std::clamp(pct(0.998) * e, 0.5f, 16.0f);
+        const float white = std::min(whitest, 1 - 0.3f * std::clamp(std::log2(top) / 1.5f, 0.0f, 1.0f));
+        p.shoulder = top > white * 1.02f ? white * top / std::cbrt(top * top * top - white * white * white) : 8.0f;
     };
-    p.fuseMid = 0.56f;
-    p.contrast = pl->night ? 0.045f : 0.055f;
-    expose(lng);
+    // exposure compensation moves the brightness goal, otherwise the automatic light would cancel it
+    light(std::clamp((pl->night ? 0.13f : 0.20f) * pl->brightness / key, u * 0.6f, u * 3.0f));
     if (pl->seen[2] > 0.02f) {
-        // The photo should look like the viewfinder did, a little brighter: same overall brightness first, then the same contrast.
+        // The viewfinder shows Apple's exposure of the scene; the photo keeps that light, a little brighter.
         // At night the middle is lifted most and the darkest parts stay dark, so it still looks like night.
-        const float at[5] = BC_SEEN_AT, day[5] = {1.1f, 1.2f, 1.25f, 1.2f, 1.15f}, dark[5] = {1.0f, 1.4f, 1.8f, 1.8f, 1.6f};
+        const float at[5] = BC_SEEN_AT, day[5] = {1.1f, 1.2f, 1.25f, 1.2f, 1.1f}, dark[5] = {1.0f, 1.4f, 1.8f, 1.8f, 1.6f};
         const float cap[5] = {0.14f, 0.22f, 0.33f, 0.45f, 0.58f};      // a little above typical Pixel night photos
-        float goals[5], want = 0;
+        float goal[5];
         for (int i = 0; i < 5; i++) {
-            goals[i] = encoded(std::min(decoded(pl->seen[i]) * (pl->night ? dark : day)[i], 1.0f));
-            if (pl->night) goals[i] = std::max(pl->seen[i], std::min(goals[i], cap[i]));
-            want += goals[i] / 5;
+            goal[i] = encoded(std::min(decoded(pl->seen[i]) * (pl->night ? dark : day)[i], 1.0f));
+            if (pl->night) goal[i] = std::max(pl->seen[i], std::min(goal[i], cap[i]));
         }
-        auto mean = [&] { float m = 0; for (float q : at) m += toned(pct(q), p) / 5; return m; };
-        const float keep = sht;
-        float lo = u * 0.4f, hi = u * (pl->night ? 6.0f : 8.0f);
-        for (int i = 0; i < 18; i++) {
-            const float mid = std::sqrt(lo * hi);
-            sht = keep; expose(mid);
-            (mean() < want ? lo : hi) = mid;
-        }
-        const float spread = goals[4] - goals[0];
-        float cl = pl->night ? 0.0f : 0.03f, ch = 0.085f;
-        for (int i = 0; i < 10; i++) {
-            p.contrast = (cl + ch) / 2;
-            (toned(pct(at[4]), p) - toned(pct(at[0]), p) < spread ? cl : ch) = p.contrast;
+        auto off = [&](int from, int to) { float m = 0; for (int i = from; i <= to; i++) m += toned(pct(at[i]), p) - goal[i]; return m; };
+        for (int round = 0; round < 4; round++) {
+            float lo = u * 0.5f, hi = u * 4.0f;
+            for (int i = 0; i < 14; i++) { const float mid = std::sqrt(lo * hi); light(mid); (off(1, 3) < 0 ? lo : hi) = mid; }
+            lo = 0; hi = pl->night ? 1.5f : 2.0f;
+            for (int i = 0; i < 10; i++) { p.lift = (lo + hi) / 2; (off(0, 1) < 0 ? lo : hi) = p.lift; }
+            // large bright areas such as the sky stay as calm as they were on screen
+            const float e = p.expo;
+            lo = 0.5f; hi = 1;
+            for (int i = 0; i < 10; i++) { whitest = (lo + hi) / 2; light(e); (off(3, 4) < 0 ? lo : hi) = whitest; }
         }
     }
-    p.blackPoint = std::clamp(pct(0.002) * lng * 0.7f, 1e-4f, pl->night ? 0.008f : 0.012f);
+    const float lng = p.expo;
+    p.blackPoint = std::clamp(pct(0.002) * lng * (1 + p.lift) * 0.5f, 1e-4f, pl->night ? 0.008f : 0.012f);
     p.vibrance = 0.22f;
 
     const double x = 0.18 / lng, sigma = std::sqrt((p.noiseS * x + p.noiseR) / pl->effectiveFrames) * lng * 1.2;
@@ -416,32 +409,20 @@ void bc_auto_tone(BCPipeline *pl, const uint16_t *lum) {
     p.core[0] = (float)std::clamp((pl->night ? 2.0 : 1.2) * sigma, 0.002, 0.05); p.core[1] = p.core[0] * 0.5f; p.core[2] = p.core[0] * 0.25f;
 
     auto add = [&](const char *k, const KP &q, int gx, int gy, std::vector<BCBinding> b) { pl->add(1, k, q, gx, gy, std::move(b)); };
-    int w[8], h[8], levels = 1;
-    w[0] = qw; h[0] = qh;
-    while (levels < 8 && std::min(w[levels - 1], h[levels - 1]) > 12) {
-        w[levels] = (w[levels - 1] + 1) / 2; h[levels] = (h[levels - 1] + 1) / 2; levels++;
-    }
-    KP q = p; q.dw = qw; q.dh = qh;
-    add("k_expose", q, qw, qh, {{B_LUMA, 0}, {B_G, 0}, {B_W, 0}});
-    for (int l = 1; l < levels; l++) {
-        q.sw = w[l - 1]; q.sh = h[l - 1]; q.dw = w[l]; q.dh = h[l];
-        add("k_down4", q, w[l], h[l], {{B_G + l - 1, 0}, {B_G + l, 0}});
-        add("k_down4", q, w[l], h[l], {{B_W + l - 1, 0}, {B_W + l, 0}});
-    }
-    for (int l = levels - 1; l >= 0; l--) {
-        const bool coarsest = l == levels - 1;
-        const int c = coarsest ? l : l + 1;
-        q.clarity = l < 3 ? 0.6f : (l == 3 ? 0.3f : 0.0f);
-        q.flag = coarsest; q.sw = w[c]; q.sh = h[c]; q.dw = w[l]; q.dh = h[l];
-        // at the coarsest level slots 2 and 3 are unread; bind a distinct small buffer
-        add("k_fuse", q, w[l], h[l], {{B_G + l, 0}, {B_W + l, 0}, {B_G + c, 0}, {coarsest ? B_LUMA : B_O + c, 0}, {B_O + l, 0}});
-    }
-    q = p; q.dw = qw; q.dh = qh; q.radius = std::max(2, qw / 120); q.eps = 0.03f;
-    add("k_gainStats", q, qw, qh, {{B_LUMA, 0}, {B_O, 0}, {B_FITA, 0}});
+    const int bw = (qw + 3) / 4, bh = (qh + 3) / 4;
+    KP q = p; q.sw = qw; q.sh = qh; q.dw = bw; q.dh = bh; q.radius = std::max(2, bw / 16); q.eps = 0.35f;
     auto box = [&] {
-        q.dirX = 1; q.dirY = 0; add("k_box", q, qw, qh, {{B_FITA, 0}, {B_FITB, 0}});
-        q.dirX = 0; q.dirY = 1; add("k_box", q, qw, qh, {{B_FITB, 0}, {B_FITA, 0}});
+        q.dirX = 1; q.dirY = 0; add("k_box", q, q.dw, q.dh, {{B_FITA, 0}, {B_FITB, 0}});
+        q.dirX = 0; q.dirY = 1; add("k_box", q, q.dw, q.dh, {{B_FITB, 0}, {B_FITA, 0}});
     };
+    add("k_baseStats", q, bw, bh, {{B_LUMA, 0}, {B_FITA, 0}});
+    box();
+    add("k_baseFit", q, bw, bh, {{B_FITA, 0}});
+    box();
+    q = p; q.sw = bw; q.sh = bh; q.dw = qw; q.dh = qh; q.clarity = 0.2f;
+    add("k_relight", q, qw, qh, {{B_LUMA, 0}, {B_FITA, 0}, {B_LIGHT, 0}});
+    q = p; q.dw = qw; q.dh = qh; q.radius = std::max(2, qw / 120); q.eps = 0.03f;
+    add("k_gainStats", q, qw, qh, {{B_LUMA, 0}, {B_LIGHT, 0}, {B_FITA, 0}});
     box();
     add("k_gainFit", q, qw, qh, {{B_FITA, 0}});
     box();
@@ -457,7 +438,7 @@ void bc_auto_tone(BCPipeline *pl, const uint16_t *lum) {
         q.dirX = 0; q.dirY = 1; add("k_atrous", q, p.w, p.h, {{B_FULL4B, 0}, dst});
         src = dst;
     }
-    add("k_finish", p, p.w, p.h, {{B_FULL4A, 0}, {B_FULL4B, slice}, {B_FULL4B, slice * 2}, {B_FULL4B, slice * 3}, {B_OUT, 0}});
+    add("k_finish", p, p.w, p.h, {{B_FULL4A, 0}, {B_FULL4B, slice}, {B_FULL4B, slice * 2}, {B_FULL4B, slice * 3}, {B_OUT, 0}, {B_GAINMAP, 0}});
     q = p; q.dw = qw; q.dh = qh;
     add("k_hdr", q, qw, qh, {{B_LUMA, 0}, {B_OUT, 0}, {B_HDR, 0}});
 }
@@ -478,6 +459,7 @@ float bc_hdr_headroom(const BCPipeline *p, const uint16_t *gains) {
     for (size_t i = 0; i < n; i++) top = std::max(top, halfToFloat(gains[i * 4]));
     return top;
 }
+float bc_corner_gain(const BCDng *d) { return d->gmW > 1 ? d->gainMap[1] : 1.0f; }
 const float *bc_gainmap_data(const BCPipeline *p) { return p->gainMap.data(); }
 int bc_pass_count(const BCPipeline *p, int s) { return (int)p->stage[s].size(); }
 const char *bc_pass_kernel(const BCPipeline *p, int s, int i) { return p->stage[s][i].kernel; }

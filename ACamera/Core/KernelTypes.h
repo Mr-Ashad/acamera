@@ -23,11 +23,11 @@ struct KP {
     float tau, spatial;
     float wb[4];            // per CFA position
     float ccm[9];           // white balanced camera RGB -> linear Display P3
-    float expo[3];          // gains of the synthetic exposures
+    float expo, lift, shoulder;   // the lighting curve: overall gain, extra light for shadows, where highlights level off
     float blackPoint, contrast, vibrance;
     float sharp[3], core[3];
     float chromaSigma, eps;
-    float fuseMid, clarity; // brightness the fusion prefers; extra mid-size contrast
+    float clarity;          // extra mid-size contrast
     float sharpCap;
     float colorFloor;       // linear brightness below which colour is mostly noise
 };

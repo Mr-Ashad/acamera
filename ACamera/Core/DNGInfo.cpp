@@ -1,5 +1,7 @@
 // Minimal bounds-checked TIFF/DNG tag reader: just the calibration data the pipeline needs.
 #include "BurstCore.h"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -39,7 +41,10 @@ double value(const Reader &r, const Tag &t, uint32_t i) {
     }
 }
 
-void gainMaps(const Reader &file, const Tag &t, BCDng *out) {
+// iPhones describe lens shading as a formula (FixVignetteRadial), other phones as a map (GainMap). A file may have both.
+struct Vignette { bool found = false; double k[5]{}, cx = 0.5, cy = 0.5; float w = 4, h = 3; };
+
+void shading(const Reader &file, const Tag &t, BCDng *out, Vignette &vig) {
     if (!file.ok(t.at, t.count)) return;
     const Reader r{file.d + t.at, t.count, false};      // opcode lists are always big-endian
     const uint32_t ops = r.u32(0);
@@ -49,6 +54,11 @@ void gainMaps(const Reader &file, const Tag &t, BCDng *out) {
         const uint32_t id = r.u32(o), len = r.u32(o + 12);
         const size_t b = o + 16;
         if (!r.ok(b, len)) return;
+        if (id == 3 && len >= 56) {
+            for (int i = 0; i < 5; i++) vig.k[i] = r.f64(b + (size_t)i * 8);
+            vig.cx = r.f64(b + 40); vig.cy = r.f64(b + 48);
+            vig.found = vig.cx > 0 && vig.cx < 1 && vig.cy > 0 && vig.cy < 1;
+        }
         if (id == 9 && len >= 76) {
             const uint32_t top = r.u32(b), left = r.u32(b + 4), rp = r.u32(b + 24), cp = r.u32(b + 28);
             const uint32_t v = r.u32(b + 32), h = r.u32(b + 36), planes = r.u32(b + 72);
@@ -71,7 +81,24 @@ void gainMaps(const Reader &file, const Tag &t, BCDng *out) {
     if (seen == 15) { out->gmW = mw; out->gmH = mh; memcpy(out->gainMap, map.data(), map.size() * 4); }
 }
 
-struct Found { bool black = false, white = false, neutral = false, cm1 = false, cm2 = false, fm1 = false, fm2 = false; };
+void applyVignette(const Vignette &v, BCDng *out) {
+    if (!v.found) return;
+    if (out->gmW < 2 || out->gmH < 2) {
+        out->gmW = 33; out->gmH = 25;
+        std::fill(out->gainMap, out->gainMap + 33 * 25 * 4, 1.0f);
+    }
+    // the distance is 1 at the corner farthest from the centre
+    const double farX = std::max(v.cx, 1 - v.cx) * v.w, farY = std::max(v.cy, 1 - v.cy) * v.h, far2 = farX * farX + farY * farY;
+    for (int y = 0; y < out->gmH; y++) for (int x = 0; x < out->gmW; x++) {
+        const double dx = ((double)x / (out->gmW - 1) - v.cx) * v.w, dy = ((double)y / (out->gmH - 1) - v.cy) * v.h;
+        const double r2 = (dx * dx + dy * dy) / far2;
+        const double g = 1 + r2 * (v.k[0] + r2 * (v.k[1] + r2 * (v.k[2] + r2 * (v.k[3] + r2 * v.k[4]))));
+        if (!std::isfinite(g)) continue;
+        for (int c = 0; c < 4; c++) out->gainMap[(y * out->gmW + x) * 4 + c] *= (float)std::clamp(g, 0.5, 8.0);
+    }
+}
+
+struct Found { Vignette vig; float w = 0, h = 0; bool black = false, white = false, neutral = false, cm1 = false, cm2 = false, fm1 = false, fm2 = false; };
 
 void readIFD(const Reader &r, size_t at, int depth, BCDng *out, Found &f) {
     if (depth > 4 || !r.ok(at, 2)) return;
@@ -88,6 +115,8 @@ void readIFD(const Reader &r, size_t at, int depth, BCDng *out, Found &f) {
         if (bytes > r.n || !r.ok(t.at, (size_t)bytes)) continue;
         auto matrix = [&](float *m, bool &flag) { if (t.count >= 9) { for (int k = 0; k < 9; k++) m[k] = (float)value(r, t, k); flag = true; } };
         switch (id) {
+            case 256: f.w = (float)value(r, t, 0); break;
+            case 257: f.h = (float)value(r, t, 0); break;
             case 330: for (uint32_t k = 0; k < t.count && k < 8; k++) readIFD(r, (size_t)value(r, t, k), depth + 1, out, f); break;
             case 50713: if (t.count >= 2) { repR = (int)value(r, t, 0); repC = (int)value(r, t, 1); } break;
             case 50714: black = t; hasBlack = t.count > 0; break;
@@ -106,7 +135,10 @@ void readIFD(const Reader &r, size_t at, int depth, BCDng *out, Found &f) {
                     out->hasNoise = out->noiseS > 0 && out->noiseR >= 0;
                 }
                 break;
-            case 51009: gainMaps(r, t, out); break;
+            case 51008: case 51009: case 51022:
+                shading(r, t, out, f.vig);
+                if (f.w > 0 && f.h > 0) { f.vig.w = f.w; f.vig.h = f.h; }
+                break;
             default: break;
         }
     }
@@ -127,6 +159,7 @@ bool bc_parse_dng(const uint8_t *data, size_t size, BCDng *out) {
     if (r.u16(2) != 42) return false;
     Found f;
     readIFD(r, r.u32(4), 0, out, f);
+    applyVignette(f.vig, out);
     out->hasColor = f.cm1;
     if (f.cm1 && !f.cm2) { memcpy(out->cm2, out->cm1, sizeof out->cm1); out->illum2 = out->illum1; }
     out->hasForward = f.fm1;
