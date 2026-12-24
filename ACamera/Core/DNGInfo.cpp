@@ -130,9 +130,20 @@ void readIFD(const Reader &r, size_t at, int depth, BCDng *out, Found &f) {
             case 50779: out->illum2 = (int)value(r, t, 0); break;
             case 51041:
                 if (t.count >= 2) {
-                    const uint32_t p = t.count >= 6 ? 1 : 0;       // green when given per colour
-                    out->noiseS = (float)value(r, t, p * 2); out->noiseR = (float)value(r, t, p * 2 + 1);
-                    out->hasNoise = out->noiseS > 0 && out->noiseR >= 0;
+                    const uint32_t planes = t.count >= 6 ? 3 : 1;
+                    const double wt[3] = {1.0, 2.0, 1.0};
+                    double ns = 0, nr = 0, ws = 0;
+                    for (uint32_t c = 0; c < planes; c++) {
+                        const double sc = value(r, t, c * 2), rc = value(r, t, c * 2 + 1);
+                        if (sc > 0 && rc >= 0) {
+                            const double w = planes == 3 ? wt[c] : 1.0;
+                            ns += w * sc; nr += w * rc; ws += w;
+                        }
+                    }
+                    if (ws > 0) {
+                        out->noiseS = (float)(ns / ws); out->noiseR = (float)(nr / ws);
+                        out->hasNoise = true;
+                    }
                 }
                 break;
             case 51008: case 51009: case 51022:

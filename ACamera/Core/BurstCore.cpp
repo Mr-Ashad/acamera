@@ -150,11 +150,14 @@ int bc_pick_reference(const uint16_t *frames, const BCBurst *b) {
 enum {
     B_RAW, B_GAINMAP, B_MERGED, B_FLOW, B_FULL4A, B_FULL4B, B_FULL1, B_LUMA, B_FITA, B_FITB, B_OUT, B_HDR,
     B_REFPYR, B_ALTPYR = B_REFPYR + 4, B_FLOWPYR = B_ALTPYR + 4,
-    B_LIGHT = B_FLOWPYR + 4, B_COUNT
+    B_LIGHT = B_FLOWPYR + 4,
+    B_FUSG, B_FUSW = B_FUSG + 5, B_FUSL = B_FUSW + 5,
+    B_COUNT = B_FUSL + 5
 };
 
 static const char *const kKernels[] = {
-    "k_stuck", "k_gray", "k_down", "k_align", "k_merge", "k_shade", "k_green", "k_rgb", "k_chroma", "k_color", "k_luma4",
+    "k_stuck", "k_gray", "k_down", "k_align", "k_alignSub", "k_merge", "k_shade", "k_green", "k_rgb", "k_superres",
+    "k_chroma", "k_color", "k_luma4", "k_fusInit", "k_pyrDown4", "k_fusLap", "k_pyrCollapse", "k_fusGain",
     "k_baseStats", "k_baseFit", "k_relight", "k_gainStats", "k_box", "k_gainFit", "k_tone", "k_atrous", "k_finish", "k_hdr"};
 int bc_kernel_count(void) { return (int)(sizeof(kKernels) / sizeof(kKernels[0])); }
 const char *bc_kernel_name(int i) { return kKernels[i]; }
@@ -260,7 +263,7 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
     pl->need(B_OUT, area * 4);
 
     // alignment pyramid: half resolution grey, then /2, /4, /4
-    const int down[4] = {1, 2, 4, 4}, radius[4] = {1, 4, 4, 4}, tile[4] = {16, 16, 16, 8}, norm[4] = {1, 2, 2, 2};
+    const int down[4] = {1, 2, 4, 4}, radius[4] = {2, 4, 4, 4}, tile[4] = {16, 16, 16, 8}, norm[4] = {1, 2, 2, 2};
     int lw[4], lh[4], tx[4], ty[4];
     for (int l = 0; l < 4; l++) {
         lw[l] = l ? std::max(1, lw[l - 1] / down[l]) : p.pw;
@@ -270,6 +273,7 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
         pl->need(B_ALTPYR + l, (size_t)lw[l] * lh[l] * 2);
         pl->need(B_FLOWPYR + l, l ? (size_t)tx[l] * ty[l] * 8 : 16);
     }
+    p.tilesX = tx[0]; p.tilesY = ty[0];
     pl->need(B_FLOW, (size_t)tx[0] * ty[0] * 8 * p.nFrames);
 
     for (int f = 0; f < p.nFrames; f++) { KP q = p; q.frame = f; pl->add(0, "k_stuck", q, p.w, p.h, {{B_RAW, 0}}); }
@@ -293,7 +297,7 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
             q.ratioLevel = l < 3 ? down[l + 1] : 1; q.prevStride = l < 3 ? tile[l + 1] / 2 : 1;
             q.clipLevel = 0.9f / std::max(1.0f, p.ratio[f]);
             q.flag = l == 0 ? f : 0;
-            pl->add(0, "k_align", q, tx[l], ty[l],
+            pl->add(0, l == 0 ? "k_alignSub" : "k_align", q, tx[l], ty[l],
                     {{B_REFPYR + l, 0}, {B_ALTPYR + l, 0}, {l < 3 ? B_FLOWPYR + l + 1 : B_FLOWPYR, 0}, {l == 0 ? B_FLOW : B_FLOWPYR + l, 0}});
         }
     }
@@ -306,12 +310,24 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
     pl->add(0, "k_shade", p, p.pw, p.ph, {{B_MERGED, 0}, {B_GAINMAP, 0}});
     pl->add(0, "k_green", p, p.w, p.h, {{B_MERGED, 0}, {B_FULL1, 0}});
     pl->add(0, "k_rgb", p, p.w, p.h, {{B_MERGED, 0}, {B_FULL1, 0}, {B_FULL4A, 0}});
+    int from = B_FULL4A, to = B_FULL4B;
+    std::vector<int> chromaSteps;
+    if (p.nFrames > 1) {
+        KP q = p;
+        // Stronger guide anchor in the dark so noisy alt samples cannot introduce speckle.
+        q.srPrior = b->night ? 1.5f : 0.45f;
+        pl->add(0, "k_superres", q, p.w, p.h, {{B_RAW, 0}, {B_FLOW, 0}, {B_FULL4A, 0}, {B_GAINMAP, 0}, {B_FULL4B, 0}});
+        from = B_FULL4B; to = B_FULL4A;
+        // Odd pass count returns the result to B_FULL4A so B_FULL4B is free for Stage 1 detail layers.
+        chromaSteps = b->night ? std::vector<int>{1, 2, 4, 8, 14} : std::vector<int>{1, 2, 5};
+    } else {
+        chromaSteps = b->night ? std::vector<int>{2, 4, 8, 14} : std::vector<int>{2, 5};
+    }
     {
         KP q = p;
         q.chromaSigma = (float)(0.3 * std::sqrt(2.0 * p.noiseS / pl->effectiveFrames));
         q.eps = 0.01f + std::min(p.noiseR / std::max(p.noiseS, 1e-8f), 0.02f);     // read noise, in units of brightness
-        int from = B_FULL4A, to = B_FULL4B;
-        for (int step : b->night ? std::vector<int>{2, 4, 8, 14} : std::vector<int>{2, 5}) {
+        for (int step : chromaSteps) {
             q.step = step; pl->add(0, "k_chroma", q, p.w, p.h, {{from, 0}, {to, 0}, {B_GAINMAP, 0}});
             std::swap(from, to);
         }
@@ -324,6 +340,14 @@ BCPipeline *bc_pipeline_create(const BCBurst *b, const BCDng *d, int ref) {
         // stage 1 working memory, reserved now so the app allocates once
         pl->need(B_LIGHT, (size_t)q.dw * q.dh * 2);
         pl->need(B_FITA, (size_t)q.dw * q.dh * 16); pl->need(B_FITB, (size_t)q.dw * q.dh * 16);
+        int fw = q.dw, fh = q.dh;
+        for (int l = 0; l < 5; l++) {
+            pl->need(B_FUSG + l, (size_t)fw * fh * 16);
+            pl->need(B_FUSW + l, (size_t)fw * fh * 16);
+            pl->need(B_FUSL + l, (size_t)fw * fh * 2);
+            fw = std::max(1, (fw + 1) / 2);
+            fh = std::max(1, (fh + 1) / 2);
+        }
     }
     return pl;
 }
@@ -409,19 +433,43 @@ void bc_auto_tone(BCPipeline *pl, const uint16_t *lum) {
     p.core[0] = (float)std::clamp((pl->night ? 2.0 : 1.2) * sigma, 0.002, 0.05); p.core[1] = p.core[0] * 0.5f; p.core[2] = p.core[0] * 0.25f;
 
     auto add = [&](const char *k, const KP &q, int gx, int gy, std::vector<BCBinding> b) { pl->add(1, k, q, gx, gy, std::move(b)); };
-    const int bw = (qw + 3) / 4, bh = (qh + 3) / 4;
-    KP q = p; q.sw = qw; q.sh = qh; q.dw = bw; q.dh = bh; q.radius = std::max(2, bw / 16); q.eps = 0.35f;
+    // Dynamic range drives how far the synthetic highlight/shadow brackets spread.
+    const float drStops = std::log2(std::max(pct(0.998), 1e-4f) / std::max(pct(0.05), 1e-4f));
+    const float hdrAmt = std::clamp((drStops - 2.5f) / 4.0f, 0.0f, 1.0f);
+    p.fusHigh = pl->night ? std::exp2(-0.5f * hdrAmt) : std::exp2(-1.1f * hdrAmt - 0.15f);
+    p.fusShadow = pl->night ? std::exp2(0.45f * hdrAmt) : std::exp2(0.85f * hdrAmt + 0.15f);
+    p.fusMidWeight = pl->night ? 3.0f : 2.6f;
+
+    int fw[5], fh[5];
+    for (int l = 0; l < 5; l++) {
+        fw[l] = l ? std::max(1, (fw[l - 1] + 1) / 2) : qw;
+        fh[l] = l ? std::max(1, (fh[l - 1] + 1) / 2) : qh;
+    }
+    KP q = p;
+    q.dw = fw[0]; q.dh = fh[0];
+    add("k_fusInit", q, q.dw, q.dh, {{B_LUMA, 0}, {B_FUSG, 0}, {B_FUSW, 0}});
+    for (int l = 1; l < 5; l++) {
+        q = p; q.sw = fw[l - 1]; q.sh = fh[l - 1]; q.dw = fw[l]; q.dh = fh[l];
+        add("k_pyrDown4", q, q.dw, q.dh, {{B_FUSG + l - 1, 0}, {B_FUSG + l, 0}});
+        add("k_pyrDown4", q, q.dw, q.dh, {{B_FUSW + l - 1, 0}, {B_FUSW + l, 0}});
+    }
+    for (int l = 0; l < 5; l++) {
+        q = p; q.dw = fw[l]; q.dh = fh[l]; q.flag = l == 4 ? 1 : 0;
+        q.sw = l < 4 ? fw[l + 1] : fw[l]; q.sh = l < 4 ? fh[l + 1] : fh[l];
+        add("k_fusLap", q, q.dw, q.dh, {{B_FUSG + l, 0}, {B_FUSG + (l < 4 ? l + 1 : l), 0}, {B_FUSW + l, 0}, {B_FUSL + l, 0}});
+    }
+    for (int l = 3; l >= 0; l--) {
+        q = p; q.sw = fw[l + 1]; q.sh = fh[l + 1]; q.dw = fw[l]; q.dh = fh[l];
+        add("k_pyrCollapse", q, q.dw, q.dh, {{B_FUSL + l + 1, 0}, {B_FUSL + l, 0}});
+    }
+    q = p; q.dw = qw; q.dh = qh;
+    add("k_fusGain", q, qw, qh, {{B_LUMA, 0}, {B_FUSL, 0}, {B_LIGHT, 0}});
+
+    q = p; q.dw = qw; q.dh = qh; q.radius = std::max(2, qw / 120); q.eps = 0.03f;
     auto box = [&] {
         q.dirX = 1; q.dirY = 0; add("k_box", q, q.dw, q.dh, {{B_FITA, 0}, {B_FITB, 0}});
         q.dirX = 0; q.dirY = 1; add("k_box", q, q.dw, q.dh, {{B_FITB, 0}, {B_FITA, 0}});
     };
-    add("k_baseStats", q, bw, bh, {{B_LUMA, 0}, {B_FITA, 0}});
-    box();
-    add("k_baseFit", q, bw, bh, {{B_FITA, 0}});
-    box();
-    q = p; q.sw = bw; q.sh = bh; q.dw = qw; q.dh = qh; q.clarity = 0.2f;
-    add("k_relight", q, qw, qh, {{B_LUMA, 0}, {B_FITA, 0}, {B_LIGHT, 0}});
-    q = p; q.dw = qw; q.dh = qh; q.radius = std::max(2, qw / 120); q.eps = 0.03f;
     add("k_gainStats", q, qw, qh, {{B_LUMA, 0}, {B_LIGHT, 0}, {B_FITA, 0}});
     box();
     add("k_gainFit", q, qw, qh, {{B_FITA, 0}});

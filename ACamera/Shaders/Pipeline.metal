@@ -104,6 +104,45 @@ kernel void k_align(device const half* ref [[buffer(0)]], device const half* alt
     flow[p.flag * p.tilesX * p.tilesY + ty * p.tilesX + tx] = bestV;
 }
 
+// Finest alignment level: integer search followed by 1D parabolic sub-pixel refinement (Bayer-quad units).
+kernel void k_alignSub(device const half* ref [[buffer(0)]], device const half* alt [[buffer(1)]],
+                       device const int2* prev [[buffer(2)]], device float2* flow [[buffer(3)]],
+                       constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    int tx = int(gid.x), ty = int(gid.y);
+    int ox = tx * p.stride - p.stride, oy = ty * p.stride - p.stride;
+    int2 guess = int2(0, 0);
+    if (p.prevX > 0) {
+        float cx = float(tx * p.stride) / float(p.ratioLevel * p.prevStride);
+        float cy = float(ty * p.stride) / float(p.ratioLevel * p.prevStride);
+        int ix = int(floor(cx)), iy = int(floor(cy));
+        float best = 1e30f;
+        for (int k = 0; k < 4; k++) {
+            int qx = clampi(ix + (k & 1), p.prevX), qy = clampi(iy + (k >> 1), p.prevY);
+            int2 c = prev[qy * p.prevX + qx] * p.ratioLevel;
+            float cost = tileCost(ref, alt, p, ox, oy, c.x, c.y, 1);
+            if (cost < best) { best = cost; guess = c; }
+        }
+    }
+    float best = 1e30f;
+    int2 bestV = guess;
+    for (int dy = -p.radius; dy <= p.radius; dy++)
+        for (int dx = -p.radius; dx <= p.radius; dx++) {
+            float cost = tileCost(ref, alt, p, ox, oy, guess.x + dx, guess.y + dy, p.norm);
+            cost *= 1.0f + 0.002f * float(abs(dx) + abs(dy));
+            if (cost < best) { best = cost; bestV = guess + int2(dx, dy); }
+        }
+    float c0 = tileCost(ref, alt, p, ox, oy, bestV.x, bestV.y, 2);
+    float cL = tileCost(ref, alt, p, ox, oy, bestV.x - 1, bestV.y, 2);
+    float cR = tileCost(ref, alt, p, ox, oy, bestV.x + 1, bestV.y, 2);
+    float cU = tileCost(ref, alt, p, ox, oy, bestV.x, bestV.y - 1, 2);
+    float cD = tileCost(ref, alt, p, ox, oy, bestV.x, bestV.y + 1, 2);
+    float dx2 = cL - 2.0f * c0 + cR, dy2 = cU - 2.0f * c0 + cD;
+    float minCurv = max(1e-7f, 0.002f * c0);
+    float sx = dx2 > minCurv ? clamp(0.5f * (cL - cR) / dx2, -0.5f, 0.5f) : 0.0f;
+    float sy = dy2 > minCurv ? clamp(0.5f * (cU - cD) / dy2, -0.5f, 0.5f) : 0.0f;
+    flow[p.flag * p.tilesX * p.tilesY + ty * p.tilesX + tx] = float2(float(bestV.x) + sx, float(bestV.y) + sy);
+}
+
 // ---------------------------------------------------------------- merge
 
 static inline void dft4(thread float4* re, thread float4* im, int a, int b, int c, int d, float sgn) {
@@ -136,13 +175,14 @@ static inline void fft16(thread float4* re, thread float4* im, float sgn) {
 
 // One threadgroup per 16x16 tile (per plane), one thread per row then per column.
 // Dispatched four times (tile parity), so tiles written concurrently never overlap.
-kernel void k_merge(device const ushort* raw [[buffer(0)]], device const int2* flow [[buffer(1)]],
+kernel void k_merge(device const ushort* raw [[buffer(0)]], device const float2* flow [[buffer(1)]],
                     device half4* out [[buffer(2)]], constant KP& p [[buffer(8)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint2 lid2 [[thread_position_in_threadgroup]]) {
     threadgroup float4 tRe[256];
     threadgroup float4 tIm[256];
+    threadgroup float4 tRef[256];
     threadgroup float4 lineSum[16];
-    threadgroup float lineMax[16];
+    threadgroup float lineClip[16];
     int lid = int(lid2.x);
     int tx = int(tg.x) * 2 + p.parityX, ty = int(tg.y) * 2 + p.parityY;
     if (tx >= p.tilesX || ty >= p.tilesY) return;
@@ -154,6 +194,7 @@ kernel void k_merge(device const ushort* raw [[buffer(0)]], device const int2* f
     float4 sq = float4(0.0f);
     for (int x = 0; x < 16; x++) {
         re[x] = rawCell(raw, p, p.refFrame, mirrori(ox + x, p.pw), mirrori(oy + lid, p.ph));
+        tRef[lid * 16 + x] = re[x];
         im[x] = float4(0.0f);
         sq += re[x] * re[x];
     }
@@ -169,27 +210,62 @@ kernel void k_merge(device const ushort* raw [[buffer(0)]], device const int2* f
     float4 var0 = p.noiseS * rho + p.noiseR;
     float weightSum = 1.0f;
     float4 varSum = var0;      // variance of the weighted sum
+    int ux = lid <= 8 ? lid : lid - 16;
 
     for (int z = 0; z < p.nFrames; z++) {
         if (z == p.refFrame) continue;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        int2 v = flow[z * p.tilesX * p.tilesY + ty * p.tilesX + tx];
-        float top = 0.0f;
+        float2 vf = flow[z * p.tilesX * p.tilesY + ty * p.tilesX + tx];
+        int vx = int(floor(vf.x + 0.5f)), vy = int(floor(vf.y + 0.5f));
+        float fxSub = vf.x - float(vx), fySub = vf.y - float(vy);
+        float e = p.ratio[z];
+        float clipRow = 0.0f;
         for (int x = 0; x < 16; x++) {
-            re[x] = rawCell(raw, p, z, mirrori(ox + x + v.x, p.pw), mirrori(oy + lid + v.y, p.ph));
+            float4 a = rawCell(raw, p, z, mirrori(ox + x + vx, p.pw), mirrori(oy + lid + vy, p.ph));
+            if (e > 1.05f) {
+                float4 rawZ = a * e;
+                float cx = smoothstep(0.80f, 0.95f, rawZ.x), cy = smoothstep(0.80f, 0.95f, rawZ.y);
+                float cz = smoothstep(0.80f, 0.95f, rawZ.z), cw = smoothstep(0.80f, 0.95f, rawZ.w);
+                if (cx + cy + cz + cw > 0.0f) {
+                    // Sample tRef in alt's fractional coordinate frame so the subsequent Fourier phase shift aligns it back to ref.
+                    float rx = clamp(float(x) - fxSub, 0.0f, 15.0f), ry = clamp(float(lid) - fySub, 0.0f, 15.0f);
+                    int rx0 = min(int(rx), 15), ry0 = min(int(ry), 15);
+                    int rx1 = min(rx0 + 1, 15), ry1 = min(ry0 + 1, 15);
+                    float txr = rx - float(rx0), tyr = ry - float(ry0);
+                    float4 refP = mix(mix(tRef[ry0 * 16 + rx0], tRef[ry0 * 16 + rx1], txr),
+                                      mix(tRef[ry1 * 16 + rx0], tRef[ry1 * 16 + rx1], txr), tyr);
+                    a = float4(mix(a.x, refP.x, cx), mix(a.y, refP.y, cy), mix(a.z, refP.z, cz), mix(a.w, refP.w, cw));
+                    clipRow += 0.25f * (cx + cy + cz + cw);
+                }
+            }
+            re[x] = a;
             im[x] = float4(0.0f);
-            top = max(top, max(max(re[x].x, re[x].y), max(re[x].z, re[x].w)));
         }
-        lineMax[lid] = top * p.ratio[z];
+        lineClip[lid] = clipRow;
         fft16(re, im, -1.0f);
         for (int x = 0; x < 16; x++) { tRe[lid * 16 + x] = re[x]; tIm[lid * 16 + x] = im[x]; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float peak = 0.0f;
-        for (int k = 0; k < 16; k++) { peak = max(peak, lineMax[k]); re[k] = tRe[k * 16 + lid]; im[k] = tIm[k * 16 + lid]; }
+        float clipSum = 0.0f;
+        for (int k = 0; k < 16; k++) { clipSum += lineClip[k]; re[k] = tRe[k * 16 + lid]; im[k] = tIm[k * 16 + lid]; }
         fft16(re, im, -1.0f);
 
-        float e = p.ratio[z];
+        // Separable conjugate-symmetric Fourier phase shift to align sub-pixel residual to reference.
+        float phiX = 2.0f * 3.14159265f * float(ux) * fxSub / 16.0f;
+        float hxr = cos(phiX), hxi = ux == 8 ? 0.0f : sin(phiX);
+        for (int k = 0; k < 16; k++) {
+            int uy = k <= 8 ? k : k - 16;
+            float phiY = 2.0f * 3.14159265f * float(uy) * fySub / 16.0f;
+            float hyr = cos(phiY), hyi = uy == 8 ? 0.0f : sin(phiY);
+            float cr = hxr * hyr - hxi * hyi;
+            float ci = hxr * hyi + hxi * hyr;
+            float4 rr = re[k] * cr - im[k] * ci;
+            float4 ii = re[k] * ci + im[k] * cr;
+            re[k] = rr; im[k] = ii;
+        }
+
+        float clipFrac = clamp(clipSum / n2, 0.0f, 1.0f);
         float4 varZ = p.noiseS * rho / e + p.noiseR / (e * e);
+        float4 varEff = varZ * (1.0f - clipFrac) + var0 * clipFrac;
         float4 expected = n2 * (var0 + varZ);     // E|D|^2 when only noise differs
         float4 ms = float4(0.0f);
         for (int k = 0; k < 16; k++) { float4 dr = r0[k] - re[k], di = i0[k] - im[k]; ms += dr * dr + di * di; }
@@ -197,11 +273,11 @@ kernel void k_merge(device const ushort* raw [[buffer(0)]], device const int2* f
         threadgroup_barrier(mem_flags::mem_threadgroup);
         ms = float4(0.0f);
         for (int k = 0; k < 16; k++) ms += lineSum[k];
-        float4 mm = ms / (n2 * expected);
+        float4 mm = ms / (n2 * expected * max(1.0f - clipFrac, 0.2f));
         float mismatch = 0.25f * (mm.x + mm.y + mm.z + mm.w);        // 1 = pure noise
         float trust = 1.0f / (1.0f + 0.5f * max(mismatch - 1.3f, 0.0f) * max(mismatch - 1.3f, 0.0f));
-        // longer frames carry more light and count more, unless they clip
-        float weight = e > 1.05f ? e * (1.0f - smoothstep(0.85f, 0.97f, peak)) : 1.0f;
+        // longer frames carry more light and count more on their unclipped pixels
+        float weight = e > 1.05f ? e * (1.0f - smoothstep(0.60f, 0.96f, clipFrac)) : 1.0f;
         float4 c = p.tau * trust * expected + 1e-12f;
         for (int k = 0; k < 16; k++) {
             float4 dr = r0[k] - re[k], di = i0[k] - im[k];
@@ -211,7 +287,7 @@ kernel void k_merge(device const ushort* raw [[buffer(0)]], device const int2* f
             ai[k] += weight * (im[k] + a * di);
         }
         weightSum += weight;
-        varSum += weight * weight * varZ;
+        varSum += weight * weight * varEff;
     }
 
     // residual spatial denoise: Wiener shrinkage growing with frequency
@@ -314,6 +390,100 @@ kernel void k_rgb(device const half4* m [[buffer(0)]], device const half* green 
     out[y * p.w + x] = half4(float4(r, g0, b, 1.0f));
 }
 
+// Handheld multi-frame Bayer super-resolution merge (Wronski et al. 2019 style).
+// Gathers actual R/G/B sensor samples from every aligned frame onto the full-res grid using
+// bilinear sub-pixel tile shifts, robust range weighting against the demosaiced guide at each
+// sample's true reference position, and exposure weighting for unclipped longer frames.
+static inline float3 sampleGuide(device const half4* guide, constant KP& p, float x, float y) {
+    float fx = clamp(x, 0.0f, float(p.w - 1)), fy = clamp(y, 0.0f, float(p.h - 1));
+    int x0 = min(int(fx), p.w - 1), y0 = min(int(fy), p.h - 1);
+    int x1 = min(x0 + 1, p.w - 1), y1 = min(y0 + 1, p.h - 1);
+    float tx = fx - float(x0), ty = fy - float(y0);
+    float3 a = float4(guide[y0 * p.w + x0]).xyz, b = float4(guide[y0 * p.w + x1]).xyz;
+    float3 c = float4(guide[y1 * p.w + x0]).xyz, d = float4(guide[y1 * p.w + x1]).xyz;
+    return mix(mix(a, b, tx), mix(c, d, tx), ty);
+}
+
+kernel void k_superres(device const ushort* raw [[buffer(0)]], device const float2* flow [[buffer(1)]],
+                       device const half4* guide [[buffer(2)]], device const float4* gm [[buffer(3)]],
+                       device half4* out [[buffer(4)]], constant KP& p [[buffer(8)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.w || y >= p.h) return;
+    float3 g0 = float4(guide[y * p.w + x]).xyz;
+    if (p.nFrames < 2) { out[y * p.w + x] = half4(float4(g0, 1.0f)); return; }
+
+    float3 gx = float4(guide[y * p.w + clampi(x + 1, p.w)]).xyz - float4(guide[y * p.w + clampi(x - 1, p.w)]).xyz;
+    float3 gy = float4(guide[clampi(y + 1, p.h) * p.w + x]).xyz - float4(guide[clampi(y - 1, p.h) * p.w + x]).xyz;
+    float grad2 = max(dot(gx, gx), dot(gy, gy)) * 0.25f;
+
+    // Interpolate flow from the 4 overlapping tile centres matching k_merge's (tx*8 - 0.5, ty*8 - 0.5) grid.
+    float tfx = clamp((float(x) + 0.5f) / 16.0f, 0.0f, float(p.tilesX - 1));
+    float tfy = clamp((float(y) + 0.5f) / 16.0f, 0.0f, float(p.tilesY - 1));
+    int tx0 = min(int(tfx), p.tilesX - 1), ty0 = min(int(tfy), p.tilesY - 1);
+    int tx1 = min(tx0 + 1, p.tilesX - 1), ty1 = min(ty0 + 1, p.tilesY - 1);
+    float ftx = tfx - float(tx0), fty = tfy - float(ty0);
+
+    float sumY = 0.0f;
+    float wsumY = p.srPrior;
+    int tStride = p.tilesX * p.tilesY;
+    int fStride = p.w * p.h;
+    float4 gSh = shading(gm, p, (float(x) + 0.5f) / float(p.w), (float(y) + 0.5f) / float(p.h));
+
+    for (int z = 0; z < p.nFrames; z++) {
+        float2 vf = float2(0.0f, 0.0f);
+        if (z != p.refFrame) {
+            int o = z * tStride;
+            float2 v00 = flow[o + ty0 * p.tilesX + tx0], v10 = flow[o + ty0 * p.tilesX + tx1];
+            float2 v01 = flow[o + ty1 * p.tilesX + tx0], v11 = flow[o + ty1 * p.tilesX + tx1];
+            float2 va = float2(mix(v00.x, v10.x, ftx), mix(v00.y, v10.y, ftx));
+            float2 vb = float2(mix(v01.x, v11.x, ftx), mix(v01.y, v11.y, ftx));
+            vf = float2(mix(va.x, vb.x, fty), mix(va.y, vb.y, fty));
+        }
+        float sx = float(x) + 2.0f * vf.x, sy = float(y) + 2.0f * vf.y;
+        int ix0 = int(floor(sx + 0.5f)), iy0 = int(floor(sy + 0.5f));
+        float e = p.ratio[z];
+        int base = z * fStride;
+        for (int dy = -1; dy <= 1; dy++) {
+            int iy = iy0 + dy;
+            if (iy < 0 || iy >= p.h) continue;
+            for (int dx = -1; dx <= 1; dx++) {
+                int ix = ix0 + dx;
+                if (ix < 0 || ix >= p.w) continue;
+                int q = (iy & 1) * 2 + (ix & 1);
+                int c = p.cfa[q];
+                float rawNorm = (float(raw[base + iy * p.w + ix]) - p.black[q]) * p.invRange;
+                float we = e > 1.05f ? e * (1.0f - smoothstep(0.80f, 0.95f, rawNorm)) : 1.0f;
+                if (we < 0.01f) continue;
+                float gainCh = gSh[q] * p.wb[q];
+                float val = clamp((rawNorm / e) * gainCh, -0.25f, 1.0f);
+                float ddx = float(ix) - sx, ddy = float(iy) - sy;
+                float d2 = ddx * ddx + ddy * ddy;
+                float ws = exp(-d2 * 2.45f);      // sigma ~ 0.45 full-res px across all CFA channels
+                if (ws < 0.02f) continue;
+                float3 gAt = sampleGuide(guide, p, float(ix) - 2.0f * vf.x, float(iy) - 2.0f * vf.y);
+                float d = val - gAt[c];
+                float wr = 1.0f;
+                if (z != p.refFrame || d2 > 0.01f) {
+                    float sig = max(dot(gAt, float3(0.25f, 0.5f, 0.25f)) / max(gainCh, 0.1f), 0.0f);
+                    float varZ = (p.noiseS * sig / e + p.noiseR / (e * e)) * gainCh * gainCh;
+                    float tol2 = 9.0f * varZ + 0.025f * grad2 + 1e-6f;
+                    wr = 1.0f / (1.0f + (d * d) / tol2);
+                }
+                // Inverse channel gain down-weights noisier R/B samples while pooling all CFA positions for detail.
+                float wc = 1.0f / max(p.wb[q], 1.0f);
+                float w = we * ws * wr * wc;
+                sumY += w * d;
+                wsumY += w;
+            }
+        }
+    }
+    float dY = clamp(sumY / max(wsumY, 1e-6f), -0.35f, 0.35f);
+    // Keep guide's artefact-free colour ratios while applying the super-resolved luminance residual.
+    float3 sr = clamp(g0 + float3(dY), -0.25f, 1.0f);
+    out[y * p.w + x] = half4(float4(sr, 1.0f));
+}
+
 // Sparse 3x3 bilateral on colour differences, guided by luma and chroma; run twice with growing step.
 kernel void k_chroma(device const half4* src [[buffer(0)]], device half4* dst [[buffer(1)]], device const float4* gm [[buffer(2)]],
                      constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
@@ -369,6 +539,100 @@ static inline float lighting(float l, constant KP& p) {
     x *= 1.0f + p.lift * exp(-x / 0.05f);
     float r = x / p.shoulder;
     return x / pow(1.0f + r * r * r, 1.0f / 3.0f);
+}
+
+// Multi-scale Laplacian exposure fusion (Hasinoff et al. 2016 / Mertens et al. 2007):
+// generates three synthetic exposures (highlight-safe, viewfinder-matched, shadow-lifted)
+// and blends them band-by-band in gamma space so highlights and shadows keep crisp texture.
+kernel void k_fusInit(device const half* lum [[buffer(0)]], device float4* expOut [[buffer(1)]],
+                      device float4* wOut [[buffer(2)]], constant KP& p [[buffer(8)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.dw || y >= p.dh) return;
+    int i = y * p.dw + x;
+    float l = max(float(lum[i]), 2e-5f);
+    float eD = encodeGamma(clamp(lighting(l * p.fusHigh, p), 0.0f, 1.0f));
+    float eM = encodeGamma(clamp(lighting(l, p), 0.0f, 1.0f));
+    float eB = encodeGamma(clamp(lighting(l * p.fusShadow, p), 0.0f, 1.0f));
+    expOut[i] = float4(eD, eM, eB, 0.0f);
+
+    const float inv2s2 = 1.0f / (2.0f * 0.24f * 0.24f);
+    float wD = exp(-((eD - 0.50f) * (eD - 0.50f)) * inv2s2);
+    float wM = p.fusMidWeight * exp(-((eM - 0.50f) * (eM - 0.50f)) * inv2s2);
+    float wB = exp(-((eB - 0.50f) * (eB - 0.50f)) * inv2s2);
+    // Keep highlights anchored to the shorter synthetic exposure and shadows to the longer one,
+    // leaving midtones faithful to the viewfinder curve.
+    wD *= smoothstep(0.55f, 0.88f, eM);
+    wB *= 1.0f - smoothstep(0.18f, 0.50f, eM);
+    float sum = max(wD + wM + wB, 1e-6f);
+    wOut[i] = float4(wD / sum, wM / sum, wB / sum, 0.0f);
+}
+
+kernel void k_pyrDown4(device const float4* src [[buffer(0)]], device float4* dst [[buffer(1)]],
+                       constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.dw || y >= p.dh) return;
+    int cx = int(floor((float(x) + 0.5f) * float(p.sw) / float(p.dw) - 0.5f + 0.5f));
+    int cy = int(floor((float(y) + 0.5f) * float(p.sh) / float(p.dh) - 0.5f + 0.5f));
+    const float k[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+    float4 s = float4(0.0f);
+    for (int dy = -2; dy <= 2; dy++) {
+        int yy = clampi(cy + dy, p.sh) * p.sw;
+        float wy = k[dy + 2];
+        for (int dx = -2; dx <= 2; dx++)
+            s += (wy * k[dx + 2]) * src[yy + clampi(cx + dx, p.sw)];
+    }
+    dst[y * p.dw + x] = s;
+}
+
+static inline float4 up4(device const float4* src, int w, int h, int sw, int sh, int x, int y) {
+    float fx = (float(x) + 0.5f) * float(sw) / float(w) - 0.5f;
+    float fy = (float(y) + 0.5f) * float(sh) / float(h) - 0.5f;
+    int x0 = clampi(int(floor(fx)), sw), y0 = clampi(int(floor(fy)), sh);
+    int x1 = clampi(x0 + 1, sw), y1 = clampi(y0 + 1, sh);
+    float tx = clamp(fx - float(x0), 0.0f, 1.0f), ty = clamp(fy - float(y0), 0.0f, 1.0f);
+    return mix(mix(src[y0 * sw + x0], src[y0 * sw + x1], tx), mix(src[y1 * sw + x0], src[y1 * sw + x1], tx), ty);
+}
+
+static inline float up1(device const half* src, int w, int h, int sw, int sh, int x, int y) {
+    float fx = (float(x) + 0.5f) * float(sw) / float(w) - 0.5f;
+    float fy = (float(y) + 0.5f) * float(sh) / float(h) - 0.5f;
+    int x0 = clampi(int(floor(fx)), sw), y0 = clampi(int(floor(fy)), sh);
+    int x1 = clampi(x0 + 1, sw), y1 = clampi(y0 + 1, sh);
+    float tx = clamp(fx - float(x0), 0.0f, 1.0f), ty = clamp(fy - float(y0), 0.0f, 1.0f);
+    return mix(mix(float(src[y0 * sw + x0]), float(src[y0 * sw + x1]), tx),
+               mix(float(src[y1 * sw + x0]), float(src[y1 * sw + x1]), tx), ty);
+}
+
+// p.flag == 1 on coarsest level (stores lowpass residual), 0 otherwise (stores Laplacian band).
+kernel void k_fusLap(device const float4* gCur [[buffer(0)]], device const float4* gNext [[buffer(1)]],
+                     device const float4* wCur [[buffer(2)]], device half* lapOut [[buffer(3)]],
+                     constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.dw || y >= p.dh) return;
+    int i = y * p.dw + x;
+    float4 val = p.flag ? gCur[i] : (gCur[i] - up4(gNext, p.dw, p.dh, p.sw, p.sh, x, y));
+    lapOut[i] = half(dot(wCur[i].xyz, val.xyz));
+}
+
+kernel void k_pyrCollapse(device const half* src [[buffer(0)]], device half* dst [[buffer(1)]],
+                          constant KP& p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.dw || y >= p.dh) return;
+    int i = y * p.dw + x;
+    dst[i] = half(float(dst[i]) + up1(src, p.dw, p.dh, p.sw, p.sh, x, y));
+}
+
+kernel void k_fusGain(device const half* lum [[buffer(0)]], device const half* fused [[buffer(1)]],
+                      device half* out [[buffer(2)]], constant KP& p [[buffer(8)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.dw || y >= p.dh) return;
+    int i = y * p.dw + x;
+    float l = max(float(lum[i]), 2e-5f);
+    float f = clamp(float(fused[i]), 0.0f, 1.0f);
+    float lin = max(decodeGamma(f), 1e-5f);
+    out[i] = half(log2(lin / l));
 }
 
 kernel void k_baseStats(device const half* lum [[buffer(0)]], device float4* out [[buffer(1)]],
@@ -435,7 +699,8 @@ kernel void k_tone(device half4* img [[buffer(0)]], device const float4* fit [[b
     int x0 = clampi(int(fx), p.sw), y0 = clampi(int(fy), p.sh), x1 = clampi(x0 + 1, p.sw), y1 = clampi(y0 + 1, p.sh);
     float tx = fx - float(x0), ty = fy - float(y0);
     float4 ab = mix(mix(fit[y0 * p.sw + x0], fit[y0 * p.sw + x1], tx), mix(fit[y1 * p.sw + x0], fit[y1 * p.sw + x1], tx), ty);
-    float gain = exp2(clamp(ab.x * log2(max(v.w, 2e-5f)) + ab.y, -6.0f, log2(p.expo * (1.0f + p.lift)) + 0.5f));
+    float maxGain = log2(max(p.expo * (1.0f + p.lift) * max(p.fusShadow, 1.0f), 1.0f)) + 0.5f;
+    float gain = exp2(clamp(ab.x * log2(max(v.w, 2e-5f)) + ab.y, -6.0f, maxGain));
     float3 c = v.xyz * gain;
     // dehaze: pull down the darkest values, leave the rest alone
     float l = v.w * gain, lb = max(l - p.blackPoint * exp(-l / (6.0f * p.blackPoint + 1e-5f)), 0.0f);

@@ -30,5 +30,9 @@ struct KP {
     float clarity;          // extra mid-size contrast
     float sharpCap;
     float colorFloor;       // linear brightness below which colour is mostly noise
+    float srPrior;          // weight of the demosaiced guide in multi-frame super-res
+    float fusHigh;          // synthetic short exposure factor for exposure fusion (<= 1)
+    float fusShadow;        // synthetic long exposure factor for exposure fusion (>= 1)
+    float fusMidWeight;     // relative anchor weight of the base exposure in exposure fusion
 };
 #endif
